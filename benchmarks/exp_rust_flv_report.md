@@ -242,23 +242,26 @@ ldd benchmarks/work/exp_flv/ci-bin/h264-stripe || true
   (coincide con el SHA esperado).
 - Artifact CI 1A (d6067cc / run 53155408660): SHA256
   `4f8c382ed8ed459562dd83c4b690461230e9439acd03207a3855a15f393774a7`.
-- Artifact CI 1B (verde): run `53158740149` (`exp-build`, branch
-  `exp/rust-flv-muxer`), commit `0c15c05c53b99eed16ff84f6dcd878b3cf85ec4b`.
+- Artifact CI 1B (verde): run `53161479014` (`exp-build`, branch
+  `exp/rust-flv-muxer`), commit `1d6255701223baea9c96f007a37a8748436e92aa`
+  (solo scripts/reporte; binario idéntico al run `53158740149` / commit
+  `0c15c05c53b99eed16ff84f6dcd878b3cf85ec4b`).
   - `dist/h264-stripe` SHA256:
     `e2fbebfe007ede252f3bfb9128c8e56b4dff1ae7478caead8ae3071dc5555b0e`
     (verificado con `sha256sum -c SHA256SUMS`: `h264-stripe: OK`).
   - Tamaño: `1155880` bytes.
   - `file`: `ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=abd7867e93eb23e529dcecbf6565fcbe2cfaf2db, stripped`
-  - `ldd`: `ldd (0x7f5272dd9000)` (sin librerías dinámicas).
+  - `ldd`: `ldd (0x7f062115e000)` (sin librerías dinámicas).
   - Descargado en `benchmarks/work/exp_flv/ci-bin/h264-stripe` (no ejecutado).
-- Hashes SHA256 de fuentes 1B (estado del commit de código `0c15c05`):
+- Hashes SHA256 de fuentes 1B (estado del commit de código `0c15c05`; scripts
+  actualizados en `1d62557`):
   - `src/rtmp.rs`: `3f15eab42850c1076902cd63f0740d7c1a96ebdcb933e0834ea3fd93e956948c`
   - `src/flv.rs`: `a37125259a741f860142f0f5aa3f318037297ab4d36e5fc384b2c78d9b8e6677`
   - `src/splice.rs`: `d22dbdf15d5de619b79be2a6c2b95bb262fa3bc5c2d2c124e04d7ddf97ed1cac`
   - `src/main.rs`: `97715c65227f669ea655df75800cec6f9ef5c9d54ef33389bdf3c6c70ecab41d`
   - `src/lib.rs`: `645fb585ad13aae3fa6dbf28f9e36dfaab191a26548cbc9c790cba779c1b7c7e`
-  - `scripts/rtmp_loopback_test.sh`: `8a8fb561a9b000c247cafec924d2056b2517597a2bf663c491db5d2348352e19`
-  - `scripts/rtmp_ping_probe.py`: `6210f627727f91952804d519edb4403425d8d6502425953d32cb88b28991e7d8`
+  - `scripts/rtmp_loopback_test.sh`: `8cd18f399ae0a1a397b6d6562ea04e18a82a4157cbc1a26fd5c098f3923e3e99`
+  - `scripts/rtmp_ping_probe.py`: `cd1e5df3076bdeffb9eef473795300db5afde0ba819203add3bd8df98bf9df6a`
   - `scripts/test_rtmp_loopback_static.sh`: `f503d0f8bb43a1efac5a0b6e61ee62f4ce44a0f9e033e0f377605ad241f33803`
 - Hashes SHA256 de fuentes 1A (referencia histórica):
   - `src/flv.rs`: `bb2299e5a5e5cc034f847f2ddfb260ba14921fa27ee39ac276540ced47a7c817`
