@@ -4,6 +4,7 @@ use crate::bench::{
 };
 use crate::encoder::{self, EncoderKind, RC_LOOKAHEAD};
 use crate::prepare::probe_video;
+use crate::sha256::sha256_file_hex;
 use crate::Result;
 use std::fmt::Write as _;
 use std::fs;
@@ -241,6 +242,52 @@ fn dir_media_size(dir: &Path) -> u64 {
     sum
 }
 
+struct PrevPerf {
+    name: String,
+    wall: f64,
+    fps: f64,
+    speed: f64,
+    cpu: f64,
+    rss: f64,
+    pss: f64,
+    rust: f64,
+    ffmpeg: f64,
+    x264: f64,
+    rc: String,
+    bytes: u64,
+    decode: String,
+}
+
+fn parse_perf_report(path: &Path) -> Result<Vec<PrevPerf>> {
+    let txt = fs::read_to_string(path).map_err(|e| format!("leyendo informe previo {}: {e}", path.display()))?;
+    let mut lines = txt.lines();
+    let mut found = false;
+    for line in lines.by_ref() {
+        if line.starts_with("| caso | wall (s) | fps |") { found = true; break; }
+    }
+    if !found { return Err(format!("{}: no se encontró la tabla de rendimiento", path.display())); }
+    let _ = lines.next(); // separator
+    let mut out = Vec::new();
+    for line in lines {
+        if !line.starts_with('|') || line.trim().is_empty() { break; }
+        let cells: Vec<&str> = line.trim().trim_matches('|').split('|').map(str::trim).collect();
+        if cells.len() < 13 { continue; }
+        let pf = |i: usize| -> Result<f64> {
+            cells[i].trim_end_matches('x').parse::<f64>()
+                .map_err(|_| format!("{}: valor numérico inválido '{}'", path.display(), cells[i]))
+        };
+        out.push(PrevPerf {
+            name: cells[0].to_string(), wall: pf(1)?, fps: pf(2)?, speed: pf(3)?,
+            cpu: pf(4)?, rss: pf(5)?, pss: pf(6)?, rust: pf(7)?, ffmpeg: pf(8)?, x264: pf(9)?,
+            rc: cells[10].to_string(),
+            bytes: cells[11].parse::<u64>().map_err(|_| format!("{}: bytes inválidos '{}'", path.display(), cells[11]))?,
+            decode: cells[12].to_string(),
+        });
+    }
+    if out.is_empty() { return Err(format!("{}: tabla de rendimiento vacía", path.display())); }
+    Ok(out)
+}
+
 fn cmd_version(program: &Path, args: &[&str]) -> String {
     match Command::new(program).args(args).output() {
         Ok(o) => {
@@ -254,7 +301,8 @@ fn cmd_version(program: &Path, args: &[&str]) -> String {
 fn write_report(path: &Path, primary: &FixtureMetrics, confirms: &[FixtureMetrics],
                 perf: &[PerfCase], quality: &[QualityRow], disk: &[(String, u64, u64)],
                 remux: &[(String, String, bool, String, u64)], env: &[String],
-                x264_bin: &Path, patch_hash: &str, bin_hash: &str, prepare_rows: &[(String, RunStats)]) -> Result<()> {
+                x264_bin: &Path, patch_hash: &str, bin_hash: &str, prepare_rows: &[(String, RunStats)],
+                prev_perf: Option<&[PrevPerf]>) -> Result<()> {
     let mut s = String::new();
     let _ = writeln!(s, "# Informe Ruta 2 — `h264-stripe` (x264 con `--strict-vertical-bounds`)\n");
     let _ = writeln!(s, "Fecha: 2027-01-01 (hora local del entorno de ejecución)\n");
@@ -274,7 +322,7 @@ fn write_report(path: &Path, primary: &FixtureMetrics, confirms: &[FixtureMetric
     let _ = writeln!(s, "- x264 binario: `{}` (sha256 `{}`)", x264_bin.display(), bin_hash);
     let _ = writeln!(s, "- parche: `{}` (sha256 `{}`)", encoder::X264_PATCH_REL, patch_hash);
     let _ = writeln!(s, "- `--rc-lookahead`: {} (explícito en Ruta 2 y en baseline FFmpeg)", RC_LOOKAHEAD);
-    let _ = writeln!(s, "- build: `--disable-lavf --disable-ffms --disable-swscale --disable-gpac --disable-lsmash --disable-opencl --bit-depth=8 --chroma-format=420 --disable-asm` (no había `nasm`/`yasm` en el entorno; fallback explícito documentado)\n");
+    let _ = writeln!(s, "- build: `--disable-lavf --disable-ffms --disable-swscale --disable-gpac --disable-lsmash --disable-opencl --bit-depth=8 --chroma-format=420`; modo ASM y versión de NASM en las líneas de entorno anteriores\n");
 
     let _ = writeln!(s, "## Preparación\n");
     let _ = writeln!(s, "| asset | wall (s) | CPU% | RSS árbol (MB) | PSS árbol (MB) | RSS Rust (MB) | RSS ffmpeg (MB) | RSS x264 (MB) |");
@@ -311,10 +359,10 @@ fn write_report(path: &Path, primary: &FixtureMetrics, confirms: &[FixtureMetric
         }
     }
 
-    let _ = writeln!(s, "\n## Rendimiento — FFmpeg puro vs Ruta 1 vs Ruta 2 (fixture principal)\n");
-    let _ = writeln!(s, "Mediana de las repeticiones; CPU% con `CLK_TCK` real; memoria y CPU del árbol de procesos muestreados por `/proc`. El baseline `blink` usa la misma geometría global que la edición de `mid`; el baseline `text` es aproximado (drawbox, sin la fuente bitmap de Rust).\n");
-    let _ = writeln!(s, "| caso | wall (s) | fps | speed vs 24 | CPU% | RSS árbol (MB) | PSS árbol (MB) | RSS Rust (MB) | RSS ffmpeg (MB) | RSS x264-enc (MB) | rc-lookahead | salida (bytes) | decode OK |");
-    let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
+    let _ = writeln!(s, "\n## Rendimiento — FFmpeg puro vs Ruta 1 vs Ruta 2 ASM/no-ASM (fixture principal)\n");
+    let _ = writeln!(s, "Mediana de las repeticiones; CPU% con `CLK_TCK` real; memoria y CPU del árbol de procesos muestreados por `/proc`. El baseline `blink` usa la misma geometría global que la edición de `mid`; el baseline `text` es aproximado (drawbox, sin la fuente bitmap de Rust). Las filas `Ruta 2 --disable-asm` proceden del informe de referencia indicado en Entorno.\n");
+    let _ = writeln!(s, "| caso | wall (s) | fps | speed vs 24 | CPU% | RSS árbol (MB) | PSS árbol (MB) | RSS Rust (MB) | RSS ffmpeg (MB) | RSS x264-enc (MB) | rc-lookahead | salida (bytes) | decode OK | ganancia wall ASM/no-ASM |");
+    let _ = writeln!(s, "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|");
     for c in perf {
         let wall = med_stat(&c.samples, |x| x.wall_s);
         let fps = primary.frames as f64 / wall.max(1e-9);
@@ -326,8 +374,17 @@ fn write_report(path: &Path, primary: &FixtureMetrics, confirms: &[FixtureMetric
         let ff = med_stat(&c.samples, |x| x.ffmpeg_rss_mb);
         let x264 = med_stat(&c.samples, |x| x.x264_rss_mb);
         let dec = if c.decode_ok { "sí".to_string() } else { format!("NO: {}", c.decode_err.replace('\n', " ")) };
-        let _ = writeln!(s, "| {} | {:.3} | {:.2} | {:.2}x | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {} |",
-            c.name, wall, fps, speed, cpu, rss, pss, rust, ff, x264, c.rc_lookahead, c.out_bytes, dec);
+        let gain = prev_perf.and_then(|pv| pv.iter().find(|p| p.name == c.name && c.name.starts_with("Ruta 2 ")))
+            .map(|p| format!("{:.2}x", p.wall / wall.max(1e-9))).unwrap_or_else(|| "-".into());
+        let _ = writeln!(s, "| {} | {:.3} | {:.2} | {:.2}x | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {} | {} |",
+            c.name, wall, fps, speed, cpu, rss, pss, rust, ff, x264, c.rc_lookahead, c.out_bytes, dec, gain);
+    }
+    if let Some(pv) = prev_perf {
+        for p in pv.iter().filter(|p| p.name.starts_with("Ruta 2 ")) {
+            let suffix = p.name.strip_prefix("Ruta 2 ").unwrap_or(&p.name);
+            let _ = writeln!(s, "| Ruta 2 --disable-asm {} | {:.3} | {:.2} | {:.2}x | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {} | - |",
+                suffix, p.wall, p.fps, p.speed, p.cpu, p.rss, p.pss, p.rust, p.ffmpeg, p.x264, p.rc, p.bytes, p.decode);
+        }
     }
 
     let _ = writeln!(s, "\n## Calidad y tamaño en `norm_720p_10s.mp4` — Ruta 2 vs Ruta 1 y vs raw normalizado\n");
@@ -381,6 +438,7 @@ pub fn run_bench_route2(args: &[String]) -> Result<()> {
     let mut report = PathBuf::from("benchmarks/route2_report.md");
     let mut work = PathBuf::from("benchmarks/work/route2");
     let mut x264_arg: Option<PathBuf> = None;
+    let mut compare_report: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
@@ -392,12 +450,17 @@ pub fn run_bench_route2(args: &[String]) -> Result<()> {
             "--report" => { i += 1; report = PathBuf::from(args.get(i).ok_or("falta --report")?); }
             "--work-dir" => { i += 1; work = PathBuf::from(args.get(i).ok_or("falta --work-dir")?); }
             "--x264-bin" => { i += 1; x264_arg = Some(PathBuf::from(args.get(i).ok_or("falta --x264-bin")?)); }
-            "-h" | "--help" => return Err("uso: h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> ... --x264-bin <bin>".into()),
+            "--compare-r2-report" => { i += 1; compare_report = Some(PathBuf::from(args.get(i).ok_or("falta --compare-r2-report")?)); }
+            "-h" | "--help" => return Err("uso: h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> ... --x264-bin <bin> [--compare-r2-report <md>]".into()),
             other => return Err(format!("bench-route2: opción desconocida {other}")),
         }
         i += 1;
     }
     if runs == 0 { return Err("--runs debe ser > 0".into()); }
+    let prev_perf = match &compare_report {
+        Some(p) => Some(parse_perf_report(p)?),
+        None => None,
+    };
     let x264_bin = encoder::resolve_x264_bin(x264_arg.as_deref());
     let x264_bin = fs::canonicalize(&x264_bin).map_err(|e| format!("x264 bin {}: {e}", x264_bin.display()))?;
     let (bin_hash, patch_hash, commit) = encoder::encoder_metadata(EncoderKind::X264Patched, Some(&x264_bin))?;
@@ -550,16 +613,23 @@ pub fn run_bench_route2(args: &[String]) -> Result<()> {
     let nproc = Command::new("nproc").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
     let kernel = fs::read_to_string("/proc/version").map(|s| s.trim().to_string()).unwrap_or_default();
     let file_info = Command::new("file").arg(&x264_bin).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-    let env = vec![
+    let cfg_log = fs::read_to_string(".vendor/build/configure-native.log").unwrap_or_default();
+    let asm_state = cfg_log.lines().find_map(|l| l.strip_prefix("asm:").map(|v| v.trim().to_string())).unwrap_or_else(|| "desconocido".into());
+    let nasm_version = Command::new("nasm").arg("-v").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_else(|_| "no disponible".into());
+    let mut env = vec![
         cmd_version(Path::new("ffmpeg"), &["-version"]),
         cmd_version(&x264_bin, &["--version"]),
         cmd_version(Path::new("rustc"), &["--version"]),
         format!("nproc={nproc}; kernel={kernel}"),
         format!("binario x264: {file_info}"),
+        format!("x264 build: asm={asm_state}; nasm={nasm_version}"),
         format!("CLK_TCK={}", Command::new("getconf").arg("CLK_TCK").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()),
     ];
+    if let Some(p) = &compare_report {
+        env.push(format!("referencia no-ASM: `{}` (sha256 `{}`)", p.display(), sha256_file_hex(p)?));
+    }
     write_report(&report, &pm, &confirm_metrics, &perf, &quality, &disk, &remux, &env,
-                 &x264_bin, &patch_hash, &bin_hash, &prepare_rows)?;
+                 &x264_bin, &patch_hash, &bin_hash, &prepare_rows, prev_perf.as_deref())?;
     let all_ok = pm.all_zero && confirm_metrics.iter().all(|c| c.all_zero)
         && perf.iter().all(|p| p.decode_ok) && remux.iter().all(|r| r.2);
     eprintln!("bench-route2 OK: informe en {} (all_zero={})", report.display(), all_ok);

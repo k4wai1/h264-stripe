@@ -28,6 +28,10 @@ while [ $# -gt 0 ]; do
 done
 
 [ -f "$PATCH" ] || { echo "falta $PATCH" >&2; exit 1; }
+if [ "$NO_ASM" = 0 ]; then
+    command -v nasm >/dev/null 2>&1 || { echo "nasm no está instalado; instálelo o use --disable-asm explícitamente" >&2; exit 1; }
+    echo "nasm: $(nasm -v)"
+fi
 mkdir -p "$ROOT/.vendor" "$BUILD_ROOT" "$BIN_DIR"
 
 if [ ! -d "$SRC/.git" ]; then
@@ -65,15 +69,21 @@ build_one() {
     local tag="$1" out="$2" musl="$3"
     local bdir="$BUILD_ROOT/x264-$tag"
     prepare_copy "$bdir"
+    local clog="$BUILD_ROOT/configure-$tag.log"
     echo "== configurando $tag =="
     if [ "$musl" = 1 ]; then
         (
             cd "$bdir"
             CC=x86_64-linux-musl-gcc ./configure --host=x86_64-linux-musl \
                 --cross-prefix=x86_64-linux-musl- "${CONFIG_FLAGS[@]}"
-        )
+        ) 2>&1 | tee "$clog"
     else
-        (cd "$bdir" && ./configure "${CONFIG_FLAGS[@]}")
+        (cd "$bdir" && ./configure "${CONFIG_FLAGS[@]}") 2>&1 | tee "$clog"
+    fi
+    if [ "$NO_ASM" = 0 ]; then
+        grep -q '^asm: *yes' "$clog" || { echo "configure no habilitó ensamblador (asm != yes)" >&2; exit 1; }
+    else
+        grep -q '^asm: *no' "$clog" || { echo "configure inesperadamente habilitó ensamblador en modo --disable-asm" >&2; exit 1; }
     fi
     echo "== compilando $tag =="
     make -C "$bdir" -j"$(nproc)" >/dev/null
