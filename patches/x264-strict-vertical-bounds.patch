@@ -1,0 +1,676 @@
+diff --git a/common/base.c b/common/base.c
+index 3427727..21f6a26 100644
+--- a/common/base.c
++++ b/common/base.c
+@@ -484,6 +484,7 @@ REALIGN_STACK void x264_param_default( x264_param_t *param )
+     param->psz_clbin_file = NULL;
+     param->i_avcintra_class = 0;
+     param->i_avcintra_flavor = X264_AVCINTRA_FLAVOR_PANASONIC;
++    param->b_strict_vertical_bounds = 0;
+ }
+ 
+ static int param_apply_preset( x264_param_t *param, const char *preset )
+@@ -1235,6 +1236,10 @@ REALIGN_STACK int x264_param_parse( x264_param_t *p, const char *name, const cha
+         b_error |= parse_cqm( value, p->cqm_8py, 64 );
+         b_error |= parse_cqm( value, p->cqm_8pc, 64 );
+     }
++    OPT("strict-vertical-bounds")
++        p->b_strict_vertical_bounds = atobool(value);
++    OPT("annexb")
++        p->b_annexb = atobool(value);
+     OPT("log")
+         p->i_log_level = atoi(value);
+     OPT("dump-yuv")
+diff --git a/encoder/analyse.c b/encoder/analyse.c
+index adb63e1..ebf8382 100644
+--- a/encoder/analyse.c
++++ b/encoder/analyse.c
+@@ -396,6 +396,20 @@ static void mb_analyse_init( x264_t *h, x264_mb_analysis_t *a, int qp )
+                 h->mb.mv_limit_fpel[1][1] = (h->mb.mv_max_spel[1]>>2) - i_fpel_border;
+             }
+         }
++        if( h->param.b_strict_vertical_bounds && !PARAM_INTERLACED )
++        {
++            const int y0 = h->mb.i_mb_y * 16;
++            const int coded_h = h->mb.i_mb_height * 16;
++            const int min_qpel = X264_MAX( h->mb.mv_min_spel[1], -4 * y0 );
++            const int max_qpel = X264_MIN( h->mb.mv_max_spel[1], 4 * ( coded_h - y0 - 16 ) );
++            h->mb.mv_min[1] = X264_MAX( h->mb.mv_min[1], -4 * y0 );
++            h->mb.mv_max[1] = X264_MIN( h->mb.mv_max[1], 4 * ( coded_h - y0 - 16 ) );
++            h->mb.mv_min_spel[1] = min_qpel;
++            h->mb.mv_max_spel[1] = max_qpel;
++            /* Fullpel legal range is exactly [-y0, coded_h-y0-16]. */
++            h->mb.mv_limit_fpel[0][1] = X264_MAX( -y0, (min_qpel + 3) >> 2 );
++            h->mb.mv_limit_fpel[1][1] = X264_MIN( coded_h - y0 - 16, max_qpel >> 2 );
++        }
+         if( PARAM_INTERLACED )
+         {
+             int i = MB_INTERLACED ? 2 : h->mb.i_mb_y&1;
+@@ -2994,7 +3008,9 @@ intra_analysis:
+                     h->fdec->mb_info[h->mb.i_mb_xy] &= ~X264_MBINFO_CONSTANT;
+             }
+ 
+-            int skip_invalid = h->i_thread_frames > 1 && h->mb.cache.pskip_mv[1] > h->mb.mv_max_spel[1];
++            int skip_invalid = (h->i_thread_frames > 1 && h->mb.cache.pskip_mv[1] > h->mb.mv_max_spel[1]) ||
++                                (h->param.b_strict_vertical_bounds &&
++                                 !x264_mv_y_strict_mb_legal( h, h->mb.cache.pskip_mv[1] ));
+             /* If the current macroblock is off the frame, just skip it. */
+             if( HAVE_INTERLACED && !MB_INTERLACED && h->mb.i_mb_y * 16 >= h->param.i_height && !skip_invalid )
+                 b_skip = 1;
+@@ -3728,6 +3744,9 @@ skip_analysis:
+         psy_trellis_init( h, 0 );
+     if( h->mb.b_trellis == 1 || h->mb.b_noise_reduction )
+         h->mb.i_skip_intra = 0;
++
++    if( h->param.b_strict_vertical_bounds )
++        x264_strict_validate_mb( h );
+ }
+ 
+ /*-------------------- Update MB from the analysis ----------------------*/
+diff --git a/encoder/macroblock.c b/encoder/macroblock.c
+index b1ff680..5cb177f 100644
+--- a/encoder/macroblock.c
++++ b/encoder/macroblock.c
+@@ -28,6 +28,7 @@
+ 
+ #include "common/common.h"
+ #include "macroblock.h"
++#include "me.h"
+ 
+ /* These chroma DC functions don't have assembly versions and are only used here. */
+ 
+@@ -1128,6 +1129,9 @@ static ALWAYS_INLINE int macroblock_probe_skip_internal( x264_t *h, int b_bidir,
+ 
+ int x264_macroblock_probe_skip( x264_t *h, int b_bidir )
+ {
++    if( h->param.b_strict_vertical_bounds && !b_bidir &&
++        !x264_mv_y_strict_mb_legal( h, h->mb.cache.pskip_mv[1] ) )
++        return 0;
+     if( CHROMA_FORMAT == CHROMA_420 )
+         return macroblock_probe_skip_internal( h, b_bidir, 1, CHROMA_420 );
+     else if( CHROMA_FORMAT == CHROMA_422 )
+diff --git a/encoder/me.c b/encoder/me.c
+index 89a039d..0adac6b 100644
+--- a/encoder/me.c
++++ b/encoder/me.c
+@@ -29,6 +29,28 @@
+ #include "macroblock.h"
+ #include "me.h"
+ 
++void x264_strict_validate_mb( const x264_t *h )
++{
++    if( !h->param.b_strict_vertical_bounds )
++        return;
++    if( h->mb.i_type != P_SKIP && h->mb.i_type != P_L0 && h->mb.i_type != P_8x8 )
++        return;
++    for( int i = 0; i < 16; i++ )
++    {
++        if( h->mb.cache.ref[0][x264_scan8[i]] < 0 )
++            continue;
++        int mvy = h->mb.cache.mv[0][x264_scan8[i]][1];
++        if( !x264_mv_y_strict_legal( h, h->mb.i_mb_y * 16, 16, mvy ) )
++        {
++            int part = h->mb.i_type == P_8x8 ? h->mb.i_sub_partition[i >> 2] : h->mb.i_partition;
++            fprintf( stderr, "x264 strict-vertical-bounds violation: frame=%d mb_x=%d mb_y=%d type=%d partition=%d mvy=%d\n",
++                     h->fenc ? h->fenc->i_frame : -1, h->mb.i_mb_x, h->mb.i_mb_y,
++                     h->mb.i_type, part, mvy );
++            exit( 1 );
++        }
++    }
++}
++
+ /* presets selected from good points on the speed-vs-quality curve of several test videos
+  * subpel_iters[i_subpel_refine] = { refine_hpel, refine_qpel, me_hpel, me_qpel }
+  * where me_* are the number of EPZS iterations run on all candidate block types,
+@@ -60,84 +82,154 @@ static void refine_subpel( x264_t *h, x264_me_t *m, int hpel_iters, int qpel_ite
+ #define BITS_MVD( mx, my )\
+     (p_cost_mvx[(mx)*4] + p_cost_mvy[(my)*4])
+ 
++#define STRICT_FPEL_LEGAL( my )\
++    (!h->param.b_strict_vertical_bounds || x264_mv_y_strict_mb_legal( h, (my) * 4 ))
++#define STRICT_QPEL_LEGAL( my )\
++    (!h->param.b_strict_vertical_bounds || x264_mv_y_strict_mb_legal( h, (my) ))
++
+ #define COST_MV( mx, my )\
+ do\
+ {\
+-    int cost = h->pixf.fpelcmp[i_pixel]( p_fenc, FENC_STRIDE,\
+-                   &p_fref_w[(my)*stride+(mx)], stride )\
+-             + BITS_MVD(mx,my);\
+-    COPY3_IF_LT( bcost, cost, bmx, mx, bmy, my );\
++    if( STRICT_FPEL_LEGAL( my ) )\
++    {\
++        int cost = h->pixf.fpelcmp[i_pixel]( p_fenc, FENC_STRIDE,\
++                       &p_fref_w[(my)*stride+(mx)], stride )\
++                 + BITS_MVD(mx,my);\
++        COPY3_IF_LT( bcost, cost, bmx, mx, bmy, my );\
++    }\
+ } while( 0 )
+ 
+ #define COST_MV_HPEL( mx, my, cost )\
+ do\
+ {\
+-    intptr_t stride2 = 16;\
+-    pixel *src = h->mc.get_ref( pix, &stride2, m->p_fref, stride, mx, my, bw, bh, &m->weight[0] );\
+-    cost = h->pixf.fpelcmp[i_pixel]( p_fenc, FENC_STRIDE, src, stride2 )\
+-         + p_cost_mvx[ mx ] + p_cost_mvy[ my ];\
++    if( STRICT_QPEL_LEGAL( my ) )\
++    {\
++        intptr_t stride2 = 16;\
++        pixel *src = h->mc.get_ref( pix, &stride2, m->p_fref, stride, mx, my, bw, bh, &m->weight[0] );\
++        cost = h->pixf.fpelcmp[i_pixel]( p_fenc, FENC_STRIDE, src, stride2 )\
++             + p_cost_mvx[ mx ] + p_cost_mvy[ my ];\
++    }\
++    else\
++        cost = COST_MAX >> 4;\
+ } while( 0 )
+ 
+ #define COST_MV_X3_DIR( m0x, m0y, m1x, m1y, m2x, m2y, costs )\
+ {\
+-    pixel *pix_base = p_fref_w + bmx + bmy*stride;\
+-    h->pixf.fpelcmp_x3[i_pixel]( p_fenc,\
+-        pix_base + (m0x) + (m0y)*stride,\
+-        pix_base + (m1x) + (m1y)*stride,\
+-        pix_base + (m2x) + (m2y)*stride,\
+-        stride, costs );\
+-    (costs)[0] += BITS_MVD( bmx+(m0x), bmy+(m0y) );\
+-    (costs)[1] += BITS_MVD( bmx+(m1x), bmy+(m1y) );\
+-    (costs)[2] += BITS_MVD( bmx+(m2x), bmy+(m2y) );\
++    if( h->param.b_strict_vertical_bounds )\
++    {\
++        int cand[3][2] = {{bmx+(m0x), bmy+(m0y)}, {bmx+(m1x), bmy+(m1y)}, {bmx+(m2x), bmy+(m2y)}};\
++        for( int ci = 0; ci < 3; ci++ )\
++        {\
++            if( STRICT_FPEL_LEGAL( cand[ci][1] ) )\
++                (costs)[ci] = h->pixf.fpelcmp[i_pixel]( p_fenc, FENC_STRIDE,\
++                    &p_fref_w[cand[ci][1]*stride+cand[ci][0]], stride ) + BITS_MVD(cand[ci][0], cand[ci][1]);\
++            else\
++                (costs)[ci] = COST_MAX >> 3;\
++        }\
++    }\
++    else\
++    {\
++        pixel *pix_base = p_fref_w + bmx + bmy*stride;\
++        h->pixf.fpelcmp_x3[i_pixel]( p_fenc,\
++            pix_base + (m0x) + (m0y)*stride,\
++            pix_base + (m1x) + (m1y)*stride,\
++            pix_base + (m2x) + (m2y)*stride,\
++            stride, costs );\
++        (costs)[0] += BITS_MVD( bmx+(m0x), bmy+(m0y) );\
++        (costs)[1] += BITS_MVD( bmx+(m1x), bmy+(m1y) );\
++        (costs)[2] += BITS_MVD( bmx+(m2x), bmy+(m2y) );\
++    }\
+ }
+ 
+ #define COST_MV_X4_DIR( m0x, m0y, m1x, m1y, m2x, m2y, m3x, m3y, costs )\
+ {\
+-    pixel *pix_base = p_fref_w + bmx + bmy*stride;\
+-    h->pixf.fpelcmp_x4[i_pixel]( p_fenc,\
+-        pix_base + (m0x) + (m0y)*stride,\
+-        pix_base + (m1x) + (m1y)*stride,\
+-        pix_base + (m2x) + (m2y)*stride,\
+-        pix_base + (m3x) + (m3y)*stride,\
+-        stride, costs );\
+-    (costs)[0] += BITS_MVD( bmx+(m0x), bmy+(m0y) );\
+-    (costs)[1] += BITS_MVD( bmx+(m1x), bmy+(m1y) );\
+-    (costs)[2] += BITS_MVD( bmx+(m2x), bmy+(m2y) );\
+-    (costs)[3] += BITS_MVD( bmx+(m3x), bmy+(m3y) );\
++    if( h->param.b_strict_vertical_bounds )\
++    {\
++        int cand[4][2] = {{bmx+(m0x), bmy+(m0y)}, {bmx+(m1x), bmy+(m1y)},\
++                          {bmx+(m2x), bmy+(m2y)}, {bmx+(m3x), bmy+(m3y)}};\
++        for( int ci = 0; ci < 4; ci++ )\
++        {\
++            if( STRICT_FPEL_LEGAL( cand[ci][1] ) )\
++                (costs)[ci] = h->pixf.fpelcmp[i_pixel]( p_fenc, FENC_STRIDE,\
++                    &p_fref_w[cand[ci][1]*stride+cand[ci][0]], stride ) + BITS_MVD(cand[ci][0], cand[ci][1]);\
++            else\
++                (costs)[ci] = COST_MAX >> 4;\
++        }\
++    }\
++    else\
++    {\
++        pixel *pix_base = p_fref_w + bmx + bmy*stride;\
++        h->pixf.fpelcmp_x4[i_pixel]( p_fenc,\
++            pix_base + (m0x) + (m0y)*stride,\
++            pix_base + (m1x) + (m1y)*stride,\
++            pix_base + (m2x) + (m2y)*stride,\
++            pix_base + (m3x) + (m3y)*stride,\
++            stride, costs );\
++        (costs)[0] += BITS_MVD( bmx+(m0x), bmy+(m0y) );\
++        (costs)[1] += BITS_MVD( bmx+(m1x), bmy+(m1y) );\
++        (costs)[2] += BITS_MVD( bmx+(m2x), bmy+(m2y) );\
++        (costs)[3] += BITS_MVD( bmx+(m3x), bmy+(m3y) );\
++    }\
+ }
+ 
+ #define COST_MV_X4( m0x, m0y, m1x, m1y, m2x, m2y, m3x, m3y )\
+ {\
+-    pixel *pix_base = p_fref_w + omx + omy*stride;\
+-    h->pixf.fpelcmp_x4[i_pixel]( p_fenc,\
+-        pix_base + (m0x) + (m0y)*stride,\
+-        pix_base + (m1x) + (m1y)*stride,\
+-        pix_base + (m2x) + (m2y)*stride,\
+-        pix_base + (m3x) + (m3y)*stride,\
+-        stride, costs );\
+-    costs[0] += BITS_MVD( omx+(m0x), omy+(m0y) );\
+-    costs[1] += BITS_MVD( omx+(m1x), omy+(m1y) );\
+-    costs[2] += BITS_MVD( omx+(m2x), omy+(m2y) );\
+-    costs[3] += BITS_MVD( omx+(m3x), omy+(m3y) );\
+-    COPY3_IF_LT( bcost, costs[0], bmx, omx+(m0x), bmy, omy+(m0y) );\
+-    COPY3_IF_LT( bcost, costs[1], bmx, omx+(m1x), bmy, omy+(m1y) );\
+-    COPY3_IF_LT( bcost, costs[2], bmx, omx+(m2x), bmy, omy+(m2y) );\
+-    COPY3_IF_LT( bcost, costs[3], bmx, omx+(m3x), bmy, omy+(m3y) );\
++    if( h->param.b_strict_vertical_bounds )\
++    {\
++        COST_MV( omx+(m0x), omy+(m0y) );\
++        COST_MV( omx+(m1x), omy+(m1y) );\
++        COST_MV( omx+(m2x), omy+(m2y) );\
++        COST_MV( omx+(m3x), omy+(m3y) );\
++    }\
++    else\
++    {\
++        pixel *pix_base = p_fref_w + omx + omy*stride;\
++        h->pixf.fpelcmp_x4[i_pixel]( p_fenc,\
++            pix_base + (m0x) + (m0y)*stride,\
++            pix_base + (m1x) + (m1y)*stride,\
++            pix_base + (m2x) + (m2y)*stride,\
++            pix_base + (m3x) + (m3y)*stride,\
++            stride, costs );\
++        costs[0] += BITS_MVD( omx+(m0x), omy+(m0y) );\
++        costs[1] += BITS_MVD( omx+(m1x), omy+(m1y) );\
++        costs[2] += BITS_MVD( omx+(m2x), omy+(m2y) );\
++        costs[3] += BITS_MVD( omx+(m3x), omy+(m3y) );\
++        COPY3_IF_LT( bcost, costs[0], bmx, omx+(m0x), bmy, omy+(m0y) );\
++        COPY3_IF_LT( bcost, costs[1], bmx, omx+(m1x), bmy, omy+(m1y) );\
++        COPY3_IF_LT( bcost, costs[2], bmx, omx+(m2x), bmy, omy+(m2y) );\
++        COPY3_IF_LT( bcost, costs[3], bmx, omx+(m3x), bmy, omy+(m3y) );\
++    }\
+ }
+ 
+ #define COST_MV_X3_ABS( m0x, m0y, m1x, m1y, m2x, m2y )\
+ {\
+-    h->pixf.fpelcmp_x3[i_pixel]( p_fenc,\
+-        p_fref_w + (m0x) + (m0y)*stride,\
+-        p_fref_w + (m1x) + (m1y)*stride,\
+-        p_fref_w + (m2x) + (m2y)*stride,\
+-        stride, costs );\
+-    costs[0] += p_cost_mvx[(m0x)*4]; /* no cost_mvy */\
+-    costs[1] += p_cost_mvx[(m1x)*4];\
+-    costs[2] += p_cost_mvx[(m2x)*4];\
+-    COPY3_IF_LT( bcost, costs[0], bmx, m0x, bmy, m0y );\
+-    COPY3_IF_LT( bcost, costs[1], bmx, m1x, bmy, m1y );\
+-    COPY3_IF_LT( bcost, costs[2], bmx, m2x, bmy, m2y );\
++    if( h->param.b_strict_vertical_bounds )\
++    {\
++        int cand[3][2] = {{m0x, m0y}, {m1x, m1y}, {m2x, m2y}};\
++        for( int ci = 0; ci < 3; ci++ )\
++        {\
++            if( STRICT_FPEL_LEGAL( cand[ci][1] ) )\
++            {\
++                costs[ci] = h->pixf.fpelcmp[i_pixel]( p_fenc, FENC_STRIDE,\
++                    &p_fref_w[cand[ci][1]*stride+cand[ci][0]], stride ) + p_cost_mvx[cand[ci][0]*4];\
++                COPY3_IF_LT( bcost, costs[ci], bmx, cand[ci][0], bmy, cand[ci][1] );\
++            }\
++        }\
++    }\
++    else\
++    {\
++        h->pixf.fpelcmp_x3[i_pixel]( p_fenc,\
++            p_fref_w + (m0x) + (m0y)*stride,\
++            p_fref_w + (m1x) + (m1y)*stride,\
++            p_fref_w + (m2x) + (m2y)*stride,\
++            stride, costs );\
++        costs[0] += p_cost_mvx[(m0x)*4]; /* no cost_mvy */\
++        costs[1] += p_cost_mvx[(m1x)*4];\
++        costs[2] += p_cost_mvx[(m2x)*4];\
++        COPY3_IF_LT( bcost, costs[0], bmx, m0x, bmy, m0y );\
++        COPY3_IF_LT( bcost, costs[1], bmx, m1x, bmy, m1y );\
++        COPY3_IF_LT( bcost, costs[2], bmx, m2x, bmy, m2y );\
++    }\
+ }
+ 
+ /*  1  */
+@@ -211,6 +303,14 @@ void x264_me_search_ref( x264_t *h, x264_me_t *m, int16_t (*mvc)[2], int i_mvc,
+     const uint16_t *p_cost_mvx = m->p_cost_mv - m->mvp[0];
+     const uint16_t *p_cost_mvy = m->p_cost_mv - m->mvp[1];
+ 
++    if( h->param.b_strict_vertical_bounds )
++    {
++        /* Always keep a legal fullpel fallback, including mv_y = 0. */
++        bmx = 0;
++        bmy = 0;
++        COST_MV( 0, 0 );
++    }
++
+     /* Try extra predictors if provided.  If subme >= 3, check subpel predictors,
+      * otherwise round them to fullpel. */
+     if( h->mb.i_subpel_refine >= 3 )
+@@ -222,7 +322,10 @@ void x264_me_search_ref( x264_t *h, x264_me_t *m, int16_t (*mvc)[2], int i_mvc,
+         pmx = FPEL( bpred_mx );
+         pmy = FPEL( bpred_my );
+ 
+-        COST_MV_HPEL( bpred_mx, bpred_my, bpred_cost );
++        if( STRICT_QPEL_LEGAL( bpred_my ) )
++            COST_MV_HPEL( bpred_mx, bpred_my, bpred_cost );
++        else
++            bpred_cost = COST_MAX >> 4;
+         int pmv_cost = bpred_cost;
+ 
+         if( i_mvc > 0 )
+@@ -538,7 +641,8 @@ void x264_me_search_ref( x264_t *h, x264_me_t *m, int16_t (*mvc)[2], int i_mvc,
+                     {-4, 2}, { 4, 2}, {-2, 3}, { 2, 3},
+                 };
+ 
+-                if( 4*i > X264_MIN4( mv_x_max-omx, omx-mv_x_min,
++                if( h->param.b_strict_vertical_bounds ||
++                    4*i > X264_MIN4( mv_x_max-omx, omx-mv_x_min,
+                                      mv_y_max-omy, omy-mv_y_min ) )
+                 {
+                     for( int j = 0; j < 16; j++ )
+@@ -619,9 +723,14 @@ void x264_me_search_ref( x264_t *h, x264_me_t *m, int16_t (*mvc)[2], int i_mvc,
+         case X264_ME_TESA:
+         {
+             const int min_x = X264_MAX( bmx - i_me_range, mv_x_min );
+-            const int min_y = X264_MAX( bmy - i_me_range, mv_y_min );
++            int min_y = X264_MAX( bmy - i_me_range, mv_y_min );
+             const int max_x = X264_MIN( bmx + i_me_range, mv_x_max );
+-            const int max_y = X264_MIN( bmy + i_me_range, mv_y_max );
++            int max_y = X264_MIN( bmy + i_me_range, mv_y_max );
++            if( h->param.b_strict_vertical_bounds )
++            {
++                min_y = X264_MAX( min_y, -h->mb.i_mb_y * 16 );
++                max_y = X264_MIN( max_y, h->mb.i_mb_height * 16 - h->mb.i_mb_y * 16 - 16 );
++            }
+             /* SEA is fastest in multiples of 4 */
+             const int width = (max_x - min_x + 3) & ~3;
+ #if 0
+@@ -816,15 +925,18 @@ void x264_me_refine_qpel_refdupe( x264_t *h, x264_me_t *m, int *p_halfpel_thresh
+ 
+ #define COST_MV_SAD( mx, my ) \
+ { \
+-    intptr_t stride = 16; \
+-    pixel *src = h->mc.get_ref( pix, &stride, m->p_fref, m->i_stride[0], mx, my, bw, bh, &m->weight[0] ); \
+-    int cost = h->pixf.fpelcmp[i_pixel]( m->p_fenc[0], FENC_STRIDE, src, stride ) \
+-             + p_cost_mvx[ mx ] + p_cost_mvy[ my ]; \
+-    COPY3_IF_LT( bcost, cost, bmx, mx, bmy, my ); \
++    if( STRICT_QPEL_LEGAL( my ) ) \
++    { \
++        intptr_t stride = 16; \
++        pixel *src = h->mc.get_ref( pix, &stride, m->p_fref, m->i_stride[0], mx, my, bw, bh, &m->weight[0] ); \
++        int cost = h->pixf.fpelcmp[i_pixel]( m->p_fenc[0], FENC_STRIDE, src, stride ) \
++                 + p_cost_mvx[ mx ] + p_cost_mvy[ my ]; \
++        COPY3_IF_LT( bcost, cost, bmx, mx, bmy, my ); \
++    } \
+ }
+ 
+ #define COST_MV_SATD( mx, my, dir ) \
+-if( b_refine_qpel || (dir^1) != odir ) \
++if( STRICT_QPEL_LEGAL( my ) && (b_refine_qpel || (dir^1) != odir) ) \
+ { \
+     intptr_t stride = 16; \
+     pixel *src = h->mc.get_ref( pix, &stride, &m->p_fref[0], m->i_stride[0], mx, my, bw, bh, &m->weight[0] ); \
+@@ -890,7 +1002,7 @@ static void refine_subpel( x264_t *h, x264_me_t *m, int hpel_iters, int qpel_ite
+         {
+             int mx = x264_clip3( m->mvp[0], h->mb.mv_min_spel[0]+2, h->mb.mv_max_spel[0]-2 );
+             int my = x264_clip3( m->mvp[1], h->mb.mv_min_spel[1]+2, h->mb.mv_max_spel[1]-2 );
+-            if( (mx-bmx)|(my-bmy) )
++            if( ((mx-bmx)|(my-bmy)) && STRICT_QPEL_LEGAL( my ) )
+                 COST_MV_SAD( mx, my );
+         }
+ 
+@@ -898,17 +1010,37 @@ static void refine_subpel( x264_t *h, x264_me_t *m, int hpel_iters, int qpel_ite
+         for( int i = hpel_iters; i > 0; i-- )
+         {
+             int omx = bmx, omy = bmy;
+-            intptr_t stride = 64; // candidates are either all hpel or all qpel, so one stride is enough
+-            pixel *src0, *src1, *src2, *src3;
+-            src0 = h->mc.get_ref( pix,    &stride, m->p_fref, m->i_stride[0], omx, omy-2, bw, bh+1, &m->weight[0] );
+-            src2 = h->mc.get_ref( pix+32, &stride, m->p_fref, m->i_stride[0], omx-2, omy, bw+4, bh, &m->weight[0] );
+-            src1 = src0 + stride;
+-            src3 = src2 + 1;
+-            h->pixf.fpelcmp_x4[i_pixel]( m->p_fenc[0], src0, src1, src2, src3, stride, costs );
+-            costs[0] += p_cost_mvx[omx  ] + p_cost_mvy[omy-2];
+-            costs[1] += p_cost_mvx[omx  ] + p_cost_mvy[omy+2];
+-            costs[2] += p_cost_mvx[omx-2] + p_cost_mvy[omy  ];
+-            costs[3] += p_cost_mvx[omx+2] + p_cost_mvy[omy  ];
++            if( h->param.b_strict_vertical_bounds )
++            {
++                const int cx[4] = {omx, omx, omx-2, omx+2};
++                const int cy[4] = {omy-2, omy+2, omy, omy};
++                for( int k = 0; k < 4; k++ )
++                {
++                    if( STRICT_QPEL_LEGAL( cy[k] ) )
++                    {
++                        intptr_t stride = 16;
++                        pixel *src = h->mc.get_ref( pix, &stride, m->p_fref, m->i_stride[0], cx[k], cy[k], bw, bh, &m->weight[0] );
++                        costs[k] = h->pixf.fpelcmp[i_pixel]( m->p_fenc[0], FENC_STRIDE, src, stride )
++                                 + p_cost_mvx[cx[k]] + p_cost_mvy[cy[k]];
++                    }
++                    else
++                        costs[k] = COST_MAX >> 6;
++                }
++            }
++            else
++            {
++                intptr_t stride = 64; // candidates are either all hpel or all qpel, so one stride is enough
++                pixel *src0, *src1, *src2, *src3;
++                src0 = h->mc.get_ref( pix,    &stride, m->p_fref, m->i_stride[0], omx, omy-2, bw, bh+1, &m->weight[0] );
++                src2 = h->mc.get_ref( pix+32, &stride, m->p_fref, m->i_stride[0], omx-2, omy, bw+4, bh, &m->weight[0] );
++                src1 = src0 + stride;
++                src3 = src2 + 1;
++                h->pixf.fpelcmp_x4[i_pixel]( m->p_fenc[0], src0, src1, src2, src3, stride, costs );
++                costs[0] += p_cost_mvx[omx  ] + p_cost_mvy[omy-2];
++                costs[1] += p_cost_mvx[omx  ] + p_cost_mvy[omy+2];
++                costs[2] += p_cost_mvx[omx-2] + p_cost_mvy[omy  ];
++                costs[3] += p_cost_mvx[omx+2] + p_cost_mvy[omy  ];
++            }
+             COPY1_IF_LT( bcost, (costs[0]<<6)+2 );
+             COPY1_IF_LT( bcost, (costs[1]<<6)+6 );
+             COPY1_IF_LT( bcost, (costs[2]<<6)+16 );
+@@ -949,7 +1081,9 @@ static void refine_subpel( x264_t *h, x264_me_t *m, int hpel_iters, int qpel_ite
+         bdir = -1;
+         for( int i = qpel_iters; i > 0; i-- )
+         {
+-            if( bmy <= h->mb.mv_min_spel[1] || bmy >= h->mb.mv_max_spel[1] || bmx <= h->mb.mv_min_spel[0] || bmx >= h->mb.mv_max_spel[0] )
++            if( bmx <= h->mb.mv_min_spel[0] || bmx >= h->mb.mv_max_spel[0] ||
++                (!h->param.b_strict_vertical_bounds &&
++                 (bmy <= h->mb.mv_min_spel[1] || bmy >= h->mb.mv_max_spel[1])) )
+                 break;
+             odir = bdir;
+             int omx = bmx, omy = bmy;
+@@ -962,19 +1096,41 @@ static void refine_subpel( x264_t *h, x264_me_t *m, int hpel_iters, int qpel_ite
+         }
+     }
+     /* Special simplified case for subme=1 */
+-    else if( bmy > h->mb.mv_min_spel[1] && bmy < h->mb.mv_max_spel[1] && bmx > h->mb.mv_min_spel[0] && bmx < h->mb.mv_max_spel[0] )
++    else if( bmx > h->mb.mv_min_spel[0] && bmx < h->mb.mv_max_spel[0] &&
++             (h->param.b_strict_vertical_bounds ||
++              (bmy > h->mb.mv_min_spel[1] && bmy < h->mb.mv_max_spel[1])) )
+     {
+         int omx = bmx, omy = bmy;
+-        /* We have to use mc_luma because all strides must be the same to use fpelcmp_x4 */
+-        h->mc.mc_luma( pix   , 64, m->p_fref, m->i_stride[0], omx, omy-1, bw, bh, &m->weight[0] );
+-        h->mc.mc_luma( pix+16, 64, m->p_fref, m->i_stride[0], omx, omy+1, bw, bh, &m->weight[0] );
+-        h->mc.mc_luma( pix+32, 64, m->p_fref, m->i_stride[0], omx-1, omy, bw, bh, &m->weight[0] );
+-        h->mc.mc_luma( pix+48, 64, m->p_fref, m->i_stride[0], omx+1, omy, bw, bh, &m->weight[0] );
+-        h->pixf.fpelcmp_x4[i_pixel]( m->p_fenc[0], pix, pix+16, pix+32, pix+48, 64, costs );
+-        costs[0] += p_cost_mvx[omx  ] + p_cost_mvy[omy-1];
+-        costs[1] += p_cost_mvx[omx  ] + p_cost_mvy[omy+1];
+-        costs[2] += p_cost_mvx[omx-1] + p_cost_mvy[omy  ];
+-        costs[3] += p_cost_mvx[omx+1] + p_cost_mvy[omy  ];
++        if( h->param.b_strict_vertical_bounds )
++        {
++            const int cx[4] = {omx, omx, omx-1, omx+1};
++            const int cy[4] = {omy-1, omy+1, omy, omy};
++            for( int k = 0; k < 4; k++ )
++            {
++                if( STRICT_QPEL_LEGAL( cy[k] ) )
++                {
++                    intptr_t stride = 16;
++                    pixel *src = h->mc.get_ref( pix, &stride, m->p_fref, m->i_stride[0], cx[k], cy[k], bw, bh, &m->weight[0] );
++                    costs[k] = h->pixf.fpelcmp[i_pixel]( m->p_fenc[0], FENC_STRIDE, src, stride )
++                             + p_cost_mvx[cx[k]] + p_cost_mvy[cy[k]];
++                }
++                else
++                    costs[k] = COST_MAX >> 4;
++            }
++        }
++        else
++        {
++            /* We have to use mc_luma because all strides must be the same to use fpelcmp_x4 */
++            h->mc.mc_luma( pix   , 64, m->p_fref, m->i_stride[0], omx, omy-1, bw, bh, &m->weight[0] );
++            h->mc.mc_luma( pix+16, 64, m->p_fref, m->i_stride[0], omx, omy+1, bw, bh, &m->weight[0] );
++            h->mc.mc_luma( pix+32, 64, m->p_fref, m->i_stride[0], omx-1, omy, bw, bh, &m->weight[0] );
++            h->mc.mc_luma( pix+48, 64, m->p_fref, m->i_stride[0], omx+1, omy, bw, bh, &m->weight[0] );
++            h->pixf.fpelcmp_x4[i_pixel]( m->p_fenc[0], pix, pix+16, pix+32, pix+48, 64, costs );
++            costs[0] += p_cost_mvx[omx  ] + p_cost_mvy[omy-1];
++            costs[1] += p_cost_mvx[omx  ] + p_cost_mvy[omy+1];
++            costs[2] += p_cost_mvx[omx-1] + p_cost_mvy[omy  ];
++            costs[3] += p_cost_mvx[omx+1] + p_cost_mvy[omy  ];
++        }
+         bcost <<= 4;
+         COPY1_IF_LT( bcost, (costs[0]<<4)+1 );
+         COPY1_IF_LT( bcost, (costs[1]<<4)+3 );
+@@ -1194,7 +1350,7 @@ void x264_me_refine_bidir_rd( x264_t *h, x264_me_t *m0, x264_me_t *m1, int i_wei
+ #undef COST_MV_SATD
+ #define COST_MV_SATD( mx, my, dst, avoid_mvp ) \
+ { \
+-    if( !avoid_mvp || !(mx == pmx && my == pmy) ) \
++    if( STRICT_QPEL_LEGAL( my ) && (!avoid_mvp || !(mx == pmx && my == pmy)) ) \
+     { \
+         h->mc.mc_luma( pix, FDEC_STRIDE, m->p_fref, m->i_stride[0], mx, my, bw, bh, &m->weight[0] ); \
+         dst = h->pixf.mbcmp[i_pixel]( m->p_fenc[0], FENC_STRIDE, pix, FDEC_STRIDE ) \
+@@ -1207,7 +1363,7 @@ void x264_me_refine_bidir_rd( x264_t *h, x264_me_t *m0, x264_me_t *m1, int i_wei
+ 
+ #define COST_MV_RD( mx, my, satd, do_dir, mdir ) \
+ { \
+-    if( satd <= SATD_THRESH(bsatd) ) \
++    if( STRICT_QPEL_LEGAL( my ) && satd <= SATD_THRESH(bsatd) ) \
+     { \
+         uint64_t cost; \
+         M32( cache_mv ) = pack16to32_mask(mx,my); \
+@@ -1284,7 +1440,8 @@ void x264_me_refine_qpel_rd( x264_t *h, x264_me_t *m, int i_lambda2, int i4, int
+     /* check the predicted mv */
+     if( (bmx != pmx || bmy != pmy)
+         && pmx >= h->mb.mv_min_spel[0] && pmx <= h->mb.mv_max_spel[0]
+-        && pmy >= h->mb.mv_min_spel[1] && pmy <= h->mb.mv_max_spel[1] )
++        && pmy >= h->mb.mv_min_spel[1] && pmy <= h->mb.mv_max_spel[1]
++        && STRICT_QPEL_LEGAL( pmy ) )
+     {
+         COST_MV_SATD( pmx, pmy, satd, 0 );
+         COST_MV_RD  ( pmx, pmy, satd, 0, 0 );
+@@ -1297,8 +1454,9 @@ void x264_me_refine_qpel_rd( x264_t *h, x264_me_t *m, int i_lambda2, int i4, int
+         }
+     }
+ 
+-    if( bmy < h->mb.mv_min_spel[1] + 3 || bmy > h->mb.mv_max_spel[1] - 3 ||
+-        bmx < h->mb.mv_min_spel[0] + 3 || bmx > h->mb.mv_max_spel[0] - 3 )
++    if( bmx < h->mb.mv_min_spel[0] + 3 || bmx > h->mb.mv_max_spel[0] - 3 ||
++        (!h->param.b_strict_vertical_bounds &&
++         (bmy < h->mb.mv_min_spel[1] + 3 || bmy > h->mb.mv_max_spel[1] - 3)) )
+     {
+         h->mb.b_skip_mc = 0;
+         return;
+@@ -1320,8 +1478,8 @@ void x264_me_refine_qpel_rd( x264_t *h, x264_me_t *m, int i_lambda2, int i4, int
+         for( int i = 1; i < 10; i++ )
+         {
+             const int odir = mod6m1[dir+1];
+-            if( bmy < h->mb.mv_min_spel[1] + 3 ||
+-                bmy > h->mb.mv_max_spel[1] - 3 )
++            if( !h->param.b_strict_vertical_bounds &&
++                (bmy < h->mb.mv_min_spel[1] + 3 || bmy > h->mb.mv_max_spel[1] - 3) )
+                 break;
+             dir = -2;
+             omx = bmx;
+diff --git a/encoder/me.h b/encoder/me.h
+index 6d42434..e59070d 100644
+--- a/encoder/me.h
++++ b/encoder/me.h
+@@ -108,4 +108,9 @@ if( (y) > (x) )\
+     (a) = (b);\
+ }
+ 
++#include "strict_mv.h"
++
++#define x264_strict_validate_mb x264_template(strict_validate_mb)
++void x264_strict_validate_mb( const x264_t *h );
++
+ #endif
+diff --git a/encoder/strict_mv.h b/encoder/strict_mv.h
+new file mode 100644
+index 0000000..3d19176
+--- /dev/null
++++ b/encoder/strict_mv.h
+@@ -0,0 +1,33 @@
++/*****************************************************************************
++ * strict_mv.h: vertical motion-vector legality for stripe encoding
++ *****************************************************************************
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *****************************************************************************/
++
++#ifndef X264_ENCODER_STRICT_MV_H
++#define X264_ENCODER_STRICT_MV_H
++
++/* mvy is in quarter-pixel units.  y0/bh and the coded height are in luma
++ * samples.  The fractional test reserves the 6-tap luma interpolation support
++ * [-2, +3] vertically; for 4:2:0 the same test also covers chroma bilinear
++ * interpolation because y0, bh and the coded height are even. */
++static inline int x264_mv_y_strict_legal( const x264_t *h, int y0, int bh, int mvy )
++{
++    const int64_t coded_h = (int64_t)h->mb.i_mb_height * 16;
++    const int64_t q = mvy;
++    const int64_t dy = q >= 0 ? q / 4 : -((-q + 3) / 4);
++    const int yfrac = (int)(q - dy * 4);
++    if( yfrac == 0 )
++        return y0 + dy >= 0 && y0 + bh + dy <= coded_h;
++    return y0 + dy >= 2 && y0 + bh + dy + 3 <= coded_h;
++}
++
++static inline int x264_mv_y_strict_mb_legal( const x264_t *h, int mvy )
++{
++    return x264_mv_y_strict_legal( h, h->mb.i_mb_y * 16, 16, mvy );
++}
++
++#endif
+diff --git a/x264.c b/x264.c
+index 8158315..3feb770 100644
+--- a/x264.c
++++ b/x264.c
+@@ -786,6 +786,7 @@ static void help( x264_param_t *defaults, int longhelp )
+         "                                  - none, spatial, temporal, auto\n",
+                                        strtable_lookup( x264_direct_pred_names, defaults->analyse.i_direct_mv_pred ) );
+     H2( "      --no-weightb            Disable weighted prediction for B-frames\n" );
++    H2( "      --strict-vertical-bounds Restrict vertical MVs to coded frame bounds\n" );
+     H1( "      --weightp <integer>     Weighted prediction for P-frames [%d]\n"
+         "                                  - 0: Disabled\n"
+         "                                  - 1: Weighted refs\n"
+@@ -1076,6 +1077,9 @@ static struct option long_options[] =
+     { "direct",               required_argument, NULL, 0 },
+     { "weightb",              no_argument,       NULL, 'w' },
+     { "no-weightb",           no_argument,       NULL, 0 },
++    { "strict-vertical-bounds", no_argument,     NULL, 0 },
++    { "annexb",               no_argument,       NULL, 0 },
++    { "no-open-gop",          no_argument,       NULL, 0 },
+     { "weightp",              required_argument, NULL, 0 },
+     { "me",                   required_argument, NULL, 0 },
+     { "merange",              required_argument, NULL, 0 },
+diff --git a/x264.h b/x264.h
+index b3223cd..8ccbe88 100644
+--- a/x264.h
++++ b/x264.h
+@@ -374,6 +374,11 @@ typedef struct x264_param_t
+     int         i_avcintra_class;
+     int         i_avcintra_flavor;
+ 
++    /* Restrict vertical motion vectors to the coded frame so a stripe
++     * encoded as an independent picture has no prediction support crossing
++     * its horizontal seams. */
++    int         b_strict_vertical_bounds;
++
+     int         b_deblocking_filter;
+     int         i_deblocking_filter_alphac0;    /* [-6, 6] -6 light filter, 6 strong */
+     int         i_deblocking_filter_beta;       /* [-6, 6]  idem */

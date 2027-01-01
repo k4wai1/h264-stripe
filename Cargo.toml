@@ -1,0 +1,15 @@
+[package]
+name = "h264-stripe"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "H.264 horizontal stripe preparation, splicing and overlay tool"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
