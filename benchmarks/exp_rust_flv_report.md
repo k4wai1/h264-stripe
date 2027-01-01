@@ -1,4 +1,4 @@
-# Exp. muxer FLV local en Rust (compuerta 1A)
+# Exp. muxer FLV local y cliente RTMP en Rust (compuertas 1A/1B)
 
 Fecha: 2027-01-01
 Rama: `exp/rust-flv-muxer`
@@ -7,14 +7,18 @@ Worktree: `/home/luis/mis-repos/h264-stripe-exp/rust-flv-muxer`
 
 ## Alcance
 
-Compuerta 1A: muxer FLV v1 local en Rust puro para `h264-stripe splice`, seleccionable
-solo con `--mux-engine rust`. El motor por defecto sigue siendo `ffmpeg`, por lo que
-la salida `.mp4`/`.flv`/`.ts` existente y `--out -` Annex B no cambian. No incluye
-cliente RTMP ni la fase 1B.
+- Compuerta 1A (superada): muxer FLV v1 local en Rust puro para `h264-stripe splice`,
+  seleccionable solo con `--mux-engine rust`. El motor por defecto sigue siendo
+  `ffmpeg`, por lo que la salida `.mp4`/`.flv`/`.ts` existente y `--out -` Annex B
+  no cambian.
+- Compuerta 1B (implementación y CI remota): cliente RTMP mínimo en Rust puro para
+  `--out rtmp://host[:port]/app/stream_key --mux-engine rust --audio ...`, sin TLS,
+  sin dependencias externas, sin `unsafe`, sin usar `YT_KEY`/YouTube ni red externa
+  en las pruebas del subagente.
 
-## Arquitectura
+## Arquitectura 1A — muxer FLV local
 
-- `src/flv.rs` (nuevo, exportado en `src/lib.rs`):
+- `src/flv.rs` (exportado en `src/lib.rs`):
   - Cabecera FLV v1 de 13 bytes (firma `FLV`, versión 1, flags audio+vídeo `0x05`
     cuando hay audio, DataOffset 9 y `PreviousTagSize0=0`). Si no se aporta audio,
     el flag es `0x01` (vídeo solo) para no declarar una pista inexistente.
@@ -49,11 +53,14 @@ cliente RTMP ni la fase 1B.
     frames cuyo DTS inicial es menor que la duración total de vídeo; no se repite
     automáticamente el audio en `--loop` (para loops usar un AAC de la duración total,
     p. ej. `audio_120s_exact.aac` para 120 s).
+  - Refactor 1B: `FlvTagSink` abstrae el destino de tags (archivo FLV local o
+    mensajes RTMP). `FlvMuxer::with_sink` conserva la lógica de secuencias,
+    intercalado y timestamps; `FlvMuxer::new` mantiene la ruta FLV local existente.
 - `src/splice.rs`:
-  - Nuevo `MuxEngine { Ffmpeg, Rust }` y opciones `--mux-engine ffmpeg|rust`,
+  - `MuxEngine { Ffmpeg, Rust }` y opciones `--mux-engine ffmpeg|rust`,
     `--audio <archivo.aac>`.
-  - Con `--mux-engine rust` se exige salida `.flv` (o `--mux-format flv`), no `--out -`,
-    y se usa siempre la ruta de streaming existente; se mantienen `--loop`,
+  - Con `--mux-engine rust` y salida local se exige `.flv` (o `--mux-format flv`),
+    no `--out -`, y se usa la ruta de streaming; se mantienen `--loop`,
     `--dynamic-text`, `--text-bg transparent`, `--text-outline`, `--telemetry`,
     edición `mid` y chunking. La salida FLV se escribe directamente al archivo.
   - Con `--mux-engine ffmpeg` (default) se preserva la ruta y el comportamiento previos;
@@ -70,25 +77,99 @@ cliente RTMP ni la fase 1B.
     no existe un proceso de salida separado. Limitación documentada: `rss_tree_sum_mb`
     es una suma de RSS (cota superior) y `pss_self_mb` solo mide el proceso Rust, no
     el árbol completo.
-- `scripts/validate_rust_flv.py` (nuevo, versionable): validador offline sin FFmpeg
+- `scripts/validate_rust_flv.py` (versionable): validador offline sin FFmpeg
   de cabecera, flags, PreviousTagSize, timestamps 24+8, avcC, AVCC sin SPS/PPS/AUD,
   ASC y DTS exactos de audio; opcionalmente valida DTS de vídeo con `--fps`.
+
+## Arquitectura 1B — cliente RTMP mínimo Rust puro
+
+- `src/rtmp.rs` (exportado en `src/lib.rs`):
+  - **URL**: `parse_rtmp_url` estricto para `rtmp://host[:port]/app/stream_key`.
+    Puerto por defecto 1935; `host` IPv4/nombre/IPv6 entre corchetes; sin userinfo,
+    query ni fragment. Si la ruta tiene varios segmentos, el último es `stream_key`
+    y los anteriores forman `app` (rutas de aplicación documentadas, p. ej.
+    `rtmp://host:1935/app/ruta/stream` -> `app=app/ruta`, `stream_key=stream`).
+    `rtmps://` devuelve error claro: este cliente no implementa TLS (cero dependencias).
+  - **FLV -> RTMP**: RTMP no transporta cabecera FLV ni `PreviousTagSize`. Cada tag
+    FLV audio/vídeo se envía como mensaje RTMP tipo 8 (audio) o 9 (vídeo) cuyo
+    payload es exactamente el tag FLV (`VideoTagHeader`+AVCC o `AudioTagHeader`+AAC),
+    con el timestamp del tag y el `message stream ID` devuelto por `createStream`.
+    Los sequence headers AVC/AAC se envían como mensajes RTMP en timestamp 0 una sola
+    vez (los produce el muxer al inicio). No se envían bytes de archivo FLV por TCP.
+  - **Handshake simple**: C0+C1 (1+1536 = 1537 bytes), lectura S0+S1+S2 (1+1536+1536),
+    validación de S0 versión 3, campo zero de S1 y S2 como eco de C1; C2 = eco
+    exacto de S1.
+  - **Chunks RTMP**: chunk size de salida 4096 (Set Chunk Size al inicio; 128 por
+    defecto antes de cambiarlo), cabeceras fmt 0/1/2/3 de entrada, continuación de
+    mensajes grandes con fmt 3, `message stream ID` little-endian en cabecera de
+    chunk, timestamps de 24 bits con `Extended Timestamp` de 32 bits cuando
+    `timestamp >= 0xFFFFFF` (también repetido en chunks de continuación), y
+    reensamblado de mensajes entrantes con Set Chunk Size/Abort.
+  - **AMF0 propio** sin librerías: Number, Boolean, String, LongString, Object,
+    ECMA Array, Strict Array, Null, Undefined; encode/decode con límites estrictos.
+    Secuencia de publicación: `connect` (app, type, flashVer, tcUrl, fpad,
+    capabilities, audioCodecs, videoCodecs, videoFunction, objectEncoding),
+    `releaseStream`, `FCPublish`, `createStream`, `publish(stream_key, "live")`.
+    Se leen y manejan `_result`/`onStatus`, con errores claros si connect es
+    rechazado, si hay `_error`, si createStream no devuelve stream id o si publish
+    es rechazado/no inicia (`NetStream.Publish.BadName`, etc.).
+  - **Control**: Set Chunk Size (tipo 1), Abort (2), Acknowledgement (3),
+    Window Acknowledgement Size (5, con Acknowledgement al superar el umbral),
+    Set Peer Bandwidth (6, responde Window Acknowledgement Size) y User Control (4).
+    Ping Request (evento 6) se responde con Ping Response (evento 7) con el mismo
+    timestamp de 4 bytes. Errores claros ante conexión fallida y EOF.
+  - **Pacing**: solo para salida RTMP; `Pacer` usa un `Instant` monótono inicial y
+    deadlines absolutos calculados con DTS entero de vídeo
+    (`floor(first_frame*1000/fps)`), sin acumular floats ni dormir por frame. Con
+    24 fps y chunks de 48 frames (2 s) los deadlines son 0, 2000, 4000, ... ms y se
+    espera también hasta la duración total antes de cerrar. Se puede desactivar con
+    `--no-pacing` o con la API (`Pacer::new(false, ...)`/`PacingPlan.enabled=false`)
+    para tests unitarios. La salida FLV local no se pacea y no cambia.
+  - **Telemetría 1B**: `[telemetry-mux]` añade `output=flv|rtmp`, `pacing=on|off`,
+    `pace_deadline_ms`, `pace_slept_ms`, `pace_lag_ms`; `[telemetry-pace] final`
+    reporta el cierre de pacing. Se mantiene la memoria honesta de 1A (sin
+    `rss_out_mb=0`; muxer/cliente RTMP en proceso se incluye en `rss_self_mb` y
+    `rss_rust_mb`).
+- `src/splice.rs`: `--out rtmp://...` con `--mux-engine rust` crea `RtmpClient`
+  (TCP + handshake + connect/publish) y lo usa como `FlvTagSink` del mismo
+  `FlvMuxer`, conservando `--loop`, `--dynamic-text`, `--text-bg transparent`,
+  `--telemetry`, edición `mid` y chunking. El default `--mux-engine ffmpeg` y la
+  salida FLV local/Annex B no cambian.
+- `scripts/rtmp_loopback_test.sh` (versionable, no ejecutado por el subagente):
+  arranca `ffmpeg -listen 1 -i rtmp://127.0.0.1:1935/live/test -c copy -f flv ...`,
+  ejecuta el cliente Rust contra ese loopback y valida el FLV recibido con
+  `scripts/validate_rust_flv.py`.
+- Limitaciones documentadas 1B:
+  - Sin TLS: `rtmps://` no se soporta.
+  - Sin reconexión automática: si la conexión/publish falla o hay EOF, se devuelve
+    error; no se promete ni implementa reintento/reconexión.
+  - Sin autenticación/userinfo/query/fragment en la URL.
+  - El cliente es síncrono y bloqueante; los mensajes de control entrantes
+    (incluido Ping Request) se procesan mientras se esperan respuestas de comando.
+    Durante el envío de media no hay un hilo lector concurrente que atienda pings
+    del servidor.
+  - El audio no se repite automáticamente en `--loop` (misma política que 1A).
+  - No se declara compatibilidad con YouTube ni se ha probado contra YouTube; la
+    validación prevista es loopback local con FFmpeg.
 
 ## CLI añadida
 
 ```
 h264-stripe splice \
   --asset-dir <dir> \
-  --out <archivo.flv> \
+  --out <archivo.flv | rtmp://host[:port]/app/stream_key> \
   --mux-engine rust \
   [--audio <archivo.aac> | --mux-audio] \
+  [--no-pacing] \
   ...
 ```
 
 - `--mux-engine ffmpeg` es el valor por defecto (no se cambia la base).
 - `--audio <archivo.aac>` aporta el ADTS AAC (tiene prioridad sobre `--mux-audio`).
 - `--mux-audio` sin `--audio` usa `<asset-dir>/audio.aac`.
-- Sin audio, `--mux-engine rust` produce FLV solo vídeo con flags `0x01`.
+- Sin audio, `--mux-engine rust` produce FLV solo vídeo con flags `0x01` (en RTMP,
+  sin mensajes de audio).
+- `--no-pacing` desactiva el pacing de salida RTMP; no afecta a FLV local.
 
 ## CI (workflow común `exp-build`)
 
@@ -135,16 +216,10 @@ ldd benchmarks/work/exp_flv/ci-bin/h264-stripe || true
 - x264 parcheado (sin recompilar; `bin/x264-stripe-enc`):
   `5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64`
   (coincide con el SHA esperado).
-- CI run ID (verde): `53155206735` (`exp-build`, branch `exp/rust-flv-muxer`)
-- CI commit: `c733eaac0e8919d47852d3a134bfa409abae6293`
-- Artifact `dist/h264-stripe` SHA256:
-  `4f8c382ed8ed459562dd83c4b690461230e9439acd03207a3855a15f393774a7`
-  (verificado con `sha256sum -c SHA256SUMS`: `h264-stripe: OK`)
-- Artifact `dist/h264-stripe` tamaño: `1049384` bytes
-- `file` del artifact: `ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=761bf70bb03ceb851e93ee1a11dd5707d88c88ae, stripped`
-- `ldd` del artifact: `ldd (0x7f7c1459d000)` (sin librerías dinámicas; `ldd` devuelve esa salida propia para binario estático)
-- Artifact descargado en `benchmarks/work/exp_flv/ci-bin/h264-stripe` (no ejecutado).
-- Hashes SHA256 de fuentes de esta fase:
+- Artifact CI 1A (d6067cc / run 53155408660): SHA256
+  `4f8c382ed8ed459562dd83c4b690461230e9439acd03207a3855a15f393774a7`.
+- Artifact CI 1B: PENDIENTE (se completará tras el run verde de 1B).
+- Hashes SHA256 de fuentes 1A (referencia histórica):
   - `src/flv.rs`: `bb2299e5a5e5cc034f847f2ddfb260ba14921fa27ee39ac276540ced47a7c817`
   - `src/splice.rs`: `e8359881a453574358953cc94dd8d7aca77fd4c563460ba22bb7dc11edd1c846`
   - `src/main.rs`: `87f8552d7555194a563a5a0e6fd1c36eceb5f8812c831da230776a9cceaf8386`
@@ -153,32 +228,64 @@ ldd benchmarks/work/exp_flv/ci-bin/h264-stripe || true
   - `scripts/validate_rust_flv.py`: `eb2c8517a7f562b5e8b807ede50a108823e04c09d583514498e086b100a13bcd`
   - `.github/workflows/exp-build.yml`: `44b2425ed35a5b71e1f2789ece2478c825232c0464d7d9a6707995a8b1d3d29d`
 
-## Validación local serializada: PENDIENTE
+## Validación local serializada (1A): SUPERADA
 
-Pendiente de ejecución por el orquestador (el subagente no ejecutó compilación,
-tests, FFmpeg, dry-runs, benchmarks ni emisiones locales).
+Resultados reales registrados por el orquestador:
 
-Comandos sugeridos para completar esta sección de forma serializada:
+- Artifact CI: commit `d6067cc`, run `53155408660`, SHA256
+  `4f8c382ed8ed459562dd83c4b690461230e9439acd03207a3855a15f393774a7`.
+- Prueba 10 s:
+  - 240 frames, keyframes 0/2/4/6/8 s.
+  - `validate_rust_flv` OK; `ffmpeg` stderr vacío.
+  - 8 zonas con `max_abs=0` / `frames_con_diff=0` / `PSNR=inf`.
+  - Raw vídeo idéntico a base.
+  - Annex B `--out -` idéntico byte a byte a base.
+  - Default FFmpeg FLV idéntico byte a byte a base.
+  - FLV 10 s SHA256: `ef4260e66ebe00140e3a09ae4677dc73cc231c40ab21fd619e1e68d2d9c4661e`.
+- Prueba 120 s:
+  - Run local directo: wall `27.277 s` (NO es prueba de pacing).
+  - 2880 frames, 60 keyframes exactos 0..118 s.
+  - Duración `ffprobe`: `119.977 s` (último timestamp).
+  - `29,489,521` bytes, `1.966 Mbps`, 5168 frames AAC.
+  - DTS vídeo `0..119958 ms` / audio `0..119977 ms`; decode limpio.
+  - `encode_ms`: mediana `458.5`, max `550.2`.
+  - RSS Rust: spread `0.06 MB`, drift `+0.04`; x264: spread `1.62`, drift `-0.06`;
+    decoder: spread `0.50`, drift `+0.22`.
+  - FLV SHA256: `205422e1de23d09d133fd1e35fd52b26653f1b6fc5159da3437949c59d065ec0`.
+- Logs en `benchmarks/work/exp_flv/local-1a-10s` y
+  `benchmarks/work/exp_flv/local-1a-120s` (ignorados por git).
+
+## Validación loopback local serializada: PENDIENTE
+
+Pendiente de ejecución por el orquestador (el subagente no ejecutó loopback local,
+compilación, tests, FFmpeg, benchmarks ni emisiones locales en 1B).
+
+Comandos exactos previstos para el loopback (sin YouTube ni `YT_KEY`):
 
 ```
-# 1) Tests/compilación ya cubiertos por CI remoto; verificar artifact descargado.
-# 2) Preparar/usar asset de 10 s (240 frames, 24 fps, GOP 48) y audio de 120 s si aplica.
-# 3) Salida FLV Rust con audio:
-target/debug/h264-stripe splice \
+# Listener FFmpeg (una terminal / proceso en segundo plano):
+ffmpeg -hide_banner -v error -y -listen 1 \
+  -i rtmp://127.0.0.1:1935/live/test \
+  -c copy -f flv benchmarks/work/exp_flv/loopback.flv
+
+# Cliente Rust contra el listener (otra terminal):
+target/release/h264-stripe splice \
   --asset-dir <ASSET> \
-  --out benchmarks/work/exp_flv/test.flv \
+  --out rtmp://127.0.0.1:1935/live/test \
   --mux-engine rust \
   --audio <AUDIO_AAC> \
-  --mode noop
-python3 scripts/validate_rust_flv.py benchmarks/work/exp_flv/test.flv --fps 24
-ffmpeg -v error -i benchmarks/work/exp_flv/test.flv -f null -
-ffprobe -v error -show_streams -show_format benchmarks/work/exp_flv/test.flv
-# 4) Repetir con --mode text --text-bg transparent --dynamic-text --loop N --telemetry
-#    y audio de duración total; validar stderr de ffmpeg vacío, DTS monótonos,
-#    keyframes 0,2,4,... y telemetría [telemetry]/[telemetry-mux].
-# 5) Verificar que el default --mux-engine ffmpeg sigue generando salida equivalente
-#    a la base y que --out - Annex B sigue funcionando.
-# 6) Anotar aquí comandos, resultados, duraciones, RSS/PSS y hashes medidos.
+  --mode text --region 0,16,480,32 \
+  --text 'EN VIVO · #{chunk} · {time}' \
+  --text-bg transparent --dynamic-text \
+  --loop <N> --telemetry
+
+# Alternativa automatizada versionable:
+H264_STRIPE_BIN=<bin> ASSET_DIR=<ASSET> AUDIO_AAC=<AUDIO_AAC> LOOPS=<N> MODE=text \
+  scripts/rtmp_loopback_test.sh
+
+# Validación offline del FLV recibido:
+python3 scripts/validate_rust_flv.py benchmarks/work/exp_flv/loopback.flv --fps 24
+ffmpeg -v error -i benchmarks/work/exp_flv/loopback.flv -f null -
 ```
 
-Resultados locales: PENDIENTE
+Resultados loopback: PENDIENTE

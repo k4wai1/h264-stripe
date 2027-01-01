@@ -116,6 +116,43 @@ impl<W: Write> FlvWriter<W> {
     }
 }
 
+pub trait FlvTagSink {
+    fn begin(&mut self, has_audio: bool, has_video: bool) -> Result<()>;
+    fn write_tag(&mut self, tag_type: u8, timestamp_ms: u64, data: &[u8]) -> Result<()>;
+    fn flush(&mut self) -> Result<()>;
+    fn bytes_written(&self) -> u64;
+}
+
+impl<W: Write> FlvTagSink for FlvWriter<W> {
+    fn begin(&mut self, has_audio: bool, has_video: bool) -> Result<()> {
+        self.write_header(has_audio, has_video)
+    }
+    fn write_tag(&mut self, tag_type: u8, timestamp_ms: u64, data: &[u8]) -> Result<()> {
+        FlvWriter::write_tag(self, tag_type, timestamp_ms, data)
+    }
+    fn flush(&mut self) -> Result<()> {
+        FlvWriter::flush(self)
+    }
+    fn bytes_written(&self) -> u64 {
+        FlvWriter::bytes_written(self)
+    }
+}
+
+impl<S: FlvTagSink + ?Sized> FlvTagSink for Box<S> {
+    fn begin(&mut self, has_audio: bool, has_video: bool) -> Result<()> {
+        (**self).begin(has_audio, has_video)
+    }
+    fn write_tag(&mut self, tag_type: u8, timestamp_ms: u64, data: &[u8]) -> Result<()> {
+        (**self).write_tag(tag_type, timestamp_ms, data)
+    }
+    fn flush(&mut self) -> Result<()> {
+        (**self).flush()
+    }
+    fn bytes_written(&self) -> u64 {
+        (**self).bytes_written()
+    }
+}
+
 pub fn extract_sps_pps_nals(data: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let nals = parse_annex_b(data)?;
     let sps = nals
@@ -541,8 +578,8 @@ pub fn build_aac_raw_tag(cfg: &AdtsConfig, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(d)
 }
 
-pub struct FlvMuxer<W: Write> {
-    writer: FlvWriter<W>,
+pub struct FlvMuxer<S: FlvTagSink> {
+    sink: S,
     sps: Sps,
     pps: Pps,
     fps: u32,
@@ -554,9 +591,9 @@ pub struct FlvMuxer<W: Write> {
     last_timestamp_ms: Option<u64>,
 }
 
-impl<W: Write> FlvMuxer<W> {
-    pub fn new(
-        out: W,
+impl<S: FlvTagSink> FlvMuxer<S> {
+    pub fn with_sink(
+        mut sink: S,
         sps: Sps,
         pps: Pps,
         sps_nal: Vec<u8>,
@@ -569,8 +606,9 @@ impl<W: Write> FlvMuxer<W> {
         }
         let avcc = build_avc_decoder_configuration_record(&sps_nal, &pps_nal, &sps)?;
         let has_audio = audio_reader.is_some();
+        sink.begin(has_audio, true)?;
         let mut muxer = FlvMuxer {
-            writer: FlvWriter::new(out),
+            sink,
             sps,
             pps,
             fps,
@@ -581,7 +619,6 @@ impl<W: Write> FlvMuxer<W> {
             video_frames_written: 0,
             last_timestamp_ms: None,
         };
-        muxer.writer.write_header(has_audio, true)?;
         let vseq = build_avc_sequence_header_tag(&avcc);
         muxer.write_tag_checked(FLV_TAG_VIDEO, 0, &vseq)?;
         if has_audio {
@@ -600,15 +637,15 @@ impl<W: Write> FlvMuxer<W> {
     }
 
     pub fn bytes_written(&self) -> u64 {
-        self.writer.bytes_written()
+        self.sink.bytes_written()
     }
 
     pub fn video_frames_written(&self) -> u64 {
         self.video_frames_written
     }
 
-    pub fn into_writer(self) -> W {
-        self.writer.into_inner()
+    pub fn into_sink(self) -> S {
+        self.sink
     }
 
     fn write_tag_checked(&mut self, tag_type: u8, timestamp_ms: u64, data: &[u8]) -> Result<()> {
@@ -619,7 +656,7 @@ impl<W: Write> FlvMuxer<W> {
                 ));
             }
         }
-        self.writer.write_tag(tag_type, timestamp_ms, data)?;
+        self.sink.write_tag(tag_type, timestamp_ms, data)?;
         self.last_timestamp_ms = Some(timestamp_ms);
         Ok(())
     }
@@ -670,12 +707,38 @@ impl<W: Write> FlvMuxer<W> {
             self.write_tag_checked(FLV_TAG_VIDEO, dts, &data)?;
             self.video_frames_written += 1;
         }
-        self.writer.flush()
+        self.sink.flush()
     }
 
     pub fn finish(&mut self, total_video_duration_ms: u64) -> Result<()> {
         self.flush_audio_before(total_video_duration_ms)?;
-        self.writer.flush()
+        self.sink.flush()
+    }
+}
+
+impl<W: Write> FlvMuxer<FlvWriter<W>> {
+    pub fn new(
+        out: W,
+        sps: Sps,
+        pps: Pps,
+        sps_nal: Vec<u8>,
+        pps_nal: Vec<u8>,
+        fps: u32,
+        audio_reader: Option<Box<dyn Read>>,
+    ) -> Result<Self> {
+        Self::with_sink(
+            FlvWriter::new(out),
+            sps,
+            pps,
+            sps_nal,
+            pps_nal,
+            fps,
+            audio_reader,
+        )
+    }
+
+    pub fn into_writer(self) -> W {
+        self.into_sink().into_inner()
     }
 }
 
