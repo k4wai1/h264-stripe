@@ -318,19 +318,42 @@ Resultados reales obtenidos por el orquestador con el artifact
     IDÉNTICO byte a byte al FLV local 1A de 10 s.
   - Logs en `benchmarks/work/exp_flv/loopback-ping-10s` (ignorados por git).
 
-### Prueba larga 120 s con probe: PENDIENTE
+### Prueba larga 120 s con probe: COMPLETADO
 
-Pendiente de ejecución por el orquestador. Comando previsto:
+Resultados reales obtenidos por el orquestador con el artifact
+`e2fbebfe007ede252f3bfb9128c8e56b4dff1ae7478caead8ae3071dc5555b0e` (el mismo
+binario final; los cambios posteriores solo afectan a scripts/reporte):
 
-```bash
-SERVER_KIND=probe PING_DURING_MEDIA=1 PING_AFTER_MEDIA=10 \
-  H264_STRIPE_BIN=<bin> X264_BIN=<X264_BIN> ASSET_DIR=<ASSET> AUDIO_AAC=<AUDIO_120S> \
-  LOOPS=12 MODE=text scripts/rtmp_loopback_test.sh
-```
+- La emisión RTMP terminó correctamente.
+- Probe: `media=8050`, `video=2881`, `audio=5169` (incluye sequence headers),
+  `ping_sent=True` / `ping_ok=True`, `PING_RESPONSE_OK timestamp=0x12345678`.
+- `validate_rust_flv.py`: `flags05`, `tags8050`, `video2880`,
+  `DTS 0..119958`, `audio5168`, `DTS 0..119977`, `avcC 100/32`, `ASC 1210`,
+  `44100 stereo`, `last119977`.
+- `validate_live_flv.py`:
+  - decode con stderr vacío; `duration=119.977 s`.
+  - `size=29,489,521` bytes; `bitrate=1,966,344 bps`.
+  - 60 keyframes exactos 0..118 s (intervalo 2.000 s); 2880 paquetes de vídeo.
+  - 60 chunks: `encode_ms` mediana `468.6`, max `719.2`; vídeo medio
+    `1795.8 kbps`.
+  - RSS Rust: spread `0.10 MB`, drift `+0.10`; x264: spread `1.68`,
+    drift `-0.56`; decoder: spread `0.66`, drift `-0.12`.
+  - Wall calculado desde birth/modify del FLV: `120.001635 s`; speed `1.000x`,
+    fps `24.00`; `VALIDACIÓN OK`.
+- Telemetría final: `target120000`, `slept1982`, `lag0`; `control_msgs=1`,
+  `ping_responses=1`, `acks=0`.
+- FLV SHA256:
+  `205422e1de23d09d133fd1e35fd52b26653f1b6fc5159da3437949c59d065ec0`,
+  IDÉNTICO al FLV local 1A de 120 s.
+- Logs en `benchmarks/work/exp_flv/loopback-ping-120s` (`validation.log`,
+  `validator.log`, `wall.txt`, `SHA256SUMS`; ignorados por git).
+- Nota de proceso (no es un fallo RTMP): el primer comando outer terminó con
+  `rc=2` porque el subagente estaba editando el script mientras Bash lo leía
+  (error de edición concurrente); la emisión RTMP y el FLV ya habían terminado
+  correctamente. La validación posterior independiente pasó. El script final
+  `f25c83b` ya pasó `bash -n` y el test estático.
 
-Resultados 120 s: PENDIENTE
-
-### Modo listener FFmpeg: PENDIENTE / NO DISPONIBLE EN ESTE HOST
+### Modo listener FFmpeg: NO DISPONIBLE EN ESTE HOST (NO VALIDADO)
 
 Evidencia real:
 
@@ -348,6 +371,18 @@ Evidencia real:
   `probe` automáticamente si no aparece `-listen`; con `SERVER_KIND=ffmpeg` emite
   error claro y no intenta el listener; en hosts con `-listen` conserva el modo
   FFmpeg.
+
+### Estado y recomendación de integración
+
+- Probe loopback 10 s + ping: COMPLETADO.
+- Probe loopback 120 s + ping: COMPLETADO.
+- Listener FFmpeg: NO DISPONIBLE en este host (build `--enable-librtmp` sin
+  `-listen`); no validado.
+- YouTube, RTMPS y reconexión automática: NO evaluados.
+- Recomendación de integración: el cliente/muxer Rust está listo para una prueba
+  combinada en el entorno destino (texto dinámico + audio + loop + RTMP
+  loopback/ping/pacing); la integración en producción queda SUJETA A PRUEBA
+  COMBINADA en dicho entorno. No se declara compatibilidad con YouTube.
 
 ### Comandos de validación loopback (sin YouTube ni `YT_KEY`)
 
