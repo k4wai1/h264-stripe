@@ -428,6 +428,26 @@ Resultados Acknowledgement 10 s: COMPLETADOS.
 - Prueba YouTube / Prueba B: PENDIENTE de repetición por el orquestador con el
   binario nuevo; no se declara YouTube validado.
 
+### Herencia de estado por CSID en lector de control (segundo fallo Prueba B)
+
+- Segundo fallo real en Prueba B contra YouTube no listado: handshake y publish
+  pasaron, se envió chunk1 y a los ~4 s falló con
+  `error: RTMP: cabecera fmt1 sin mensaje previo`.
+- Causa: al iniciar publish, `start_control_reader()` creaba un
+  `RtmpChunkReader::new()` nuevo y solo copiaba `chunk_size`, perdiendo el estado
+  por CSID (timestamp, delta, longitud, tipo, stream_id, extended_timestamp,
+  last_fmt) aprendido en connect/releaseStream/FCPublish/createStream/publish.
+  YouTube envía su siguiente mensaje en csid3 con fmt1 heredando ese header.
+- Corrección: el lector de control recibe un snapshot del estado de cabecera por
+  CSID del reader principal (sin compartir buffers parciales; `chunk_size`
+  conservado; `bytes_read` empieza en 0 para la ventana de Acknowledgement).
+- Política fmt1/2/3 sin header previo real en el mismo CSID: se sigue rechazando
+  como framing inválido; no se inventa `stream_id`/timestamp ni se oculta
+  corrupción de framing. Tests añadidos para snapshot, fmt1 heredado y fmt1 sin
+  estado previo.
+- Prueba B: PENDIENTE de repetición por el orquestador con el binario nuevo; no
+  se declara YouTube validado.
+
 ### Estado y recomendación de integración
 
 - Probe loopback 10 s + ping: COMPLETADO.

@@ -452,7 +452,7 @@ pub fn encode_rtmp_message_chunks(
     Ok(out)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct IncomingChunkState {
     initialized: bool,
     timestamp: u32,
@@ -463,6 +463,23 @@ struct IncomingChunkState {
     extended_timestamp: bool,
     last_fmt: u8,
     buffer: Vec<u8>,
+}
+
+impl IncomingChunkState {
+    fn header_snapshot(&self) -> Self {
+        Self {
+            initialized: self.initialized,
+            timestamp: self.timestamp,
+            timestamp_delta: self.timestamp_delta,
+            message_length: self.message_length,
+            message_type_id: self.message_type_id,
+            message_stream_id: self.message_stream_id,
+            extended_timestamp: self.extended_timestamp,
+            last_fmt: self.last_fmt,
+            // Nunca se comparten buffers parciales entre readers.
+            buffer: Vec::new(),
+        }
+    }
 }
 
 pub struct RtmpChunkReader {
@@ -500,6 +517,24 @@ impl RtmpChunkReader {
     pub fn abort(&mut self, csid: u32) {
         if let Some(st) = self.streams.get_mut(&csid) {
             st.buffer.clear();
+        }
+    }
+
+    /// Snapshot para el hilo lector de control al iniciar la publicación:
+    /// conserva chunk_size y el estado de cabecera por CSID aprendido en la fase
+    /// de comandos (timestamp/delta/longitud/tipo/stream_id/extended/last_fmt)
+    /// para que mensajes fmt1/2/3 posteriores en el mismo CSID hereden el header
+    /// correctamente. Los buffers parciales no se comparten y bytes_read empieza
+    /// en 0 para contabilizar la ventana de Acknowledgement de la publicación.
+    fn snapshot_for_control(&self) -> Self {
+        let mut streams = HashMap::with_capacity(self.streams.len());
+        for (csid, st) in &self.streams {
+            streams.insert(*csid, st.header_snapshot());
+        }
+        Self {
+            chunk_size: self.chunk_size,
+            streams,
+            bytes_read: 0,
         }
     }
 
@@ -574,7 +609,12 @@ impl RtmpChunkReader {
                     let mut h = [0u8; 7];
                     Self::read_exact_counted(reader, &mut h, &mut self.bytes_read)?;
                     if !state.initialized {
-                        return Err("RTMP: cabecera fmt1 sin mensaje previo".into());
+                        // Política estricta: fmt1/2/3 solo heredan el header del
+                        // mismo CSID. Sin header previo real no se inventa
+                        // stream_id/timestamp (ocultaría corrupción de framing).
+                        return Err(format!(
+                            "RTMP: cabecera fmt1 sin mensaje previo en csid {csid} (framing inválido)"
+                        ));
                     }
                     let delta3 = read_u24_be(&h[0..3]);
                     let len = read_u24_be(&h[3..6]);
@@ -598,7 +638,9 @@ impl RtmpChunkReader {
                     let mut h = [0u8; 3];
                     Self::read_exact_counted(reader, &mut h, &mut self.bytes_read)?;
                     if !state.initialized {
-                        return Err("RTMP: cabecera fmt2 sin mensaje previo".into());
+                        return Err(format!(
+                            "RTMP: cabecera fmt2 sin mensaje previo en csid {csid} (framing inválido)"
+                        ));
                     }
                     let delta3 = read_u24_be(&h[0..3]);
                     let (delta, extended) = if delta3 == 0x00FF_FFFF {
@@ -616,7 +658,9 @@ impl RtmpChunkReader {
                 }
                 3 => {
                     if !state.initialized {
-                        return Err("RTMP: chunk fmt3 sin cabecera previa".into());
+                        return Err(format!(
+                            "RTMP: chunk fmt3 sin cabecera previa en csid {csid} (framing inválido)"
+                        ));
                     }
                     let ext_val = if state.extended_timestamp {
                         let mut e = [0u8; 4];
@@ -1148,7 +1192,7 @@ impl<T: RtmpTransport> RtmpClient<T> {
             Some(r) => r,
             None => return Ok(()),
         };
-        let initial_chunk_size = self.chunk_reader.chunk_size();
+        let control_chunk_reader = self.chunk_reader.snapshot_for_control();
         self.control_messages_processed = 0;
         self.pings_answered = 0;
         self.acks_sent = 0;
@@ -1159,11 +1203,7 @@ impl<T: RtmpTransport> RtmpClient<T> {
             .name("rtmp-control".into())
             .spawn(move || {
                 let mut reader = reader;
-                let mut chunk_reader = RtmpChunkReader::new();
-                if let Err(e) = chunk_reader.set_chunk_size(initial_chunk_size) {
-                    let _ = tx.send(ControlEvent::Error(e));
-                    return;
-                }
+                let mut chunk_reader = control_chunk_reader;
                 loop {
                     if stop_thread.load(Ordering::SeqCst) {
                         break;
@@ -1839,6 +1879,38 @@ mod tests {
         .unwrap()
     }
 
+    fn fmt1_message(
+        csid: u32,
+        delta: u32,
+        msg_type: u8,
+        payload: &[u8],
+        chunk_size: u32,
+    ) -> Vec<u8> {
+        let ext = delta >= 0x00FF_FFFF;
+        let dfield = if ext { 0x00FF_FFFF } else { delta };
+        let mut out = Vec::new();
+        out.push(0x40 | (csid as u8)); // fmt=1
+        out.extend_from_slice(&dfield.to_be_bytes()[1..]);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        out.push(msg_type);
+        if ext {
+            out.extend_from_slice(&delta.to_be_bytes());
+        }
+        let first = std::cmp::min(chunk_size as usize, payload.len());
+        out.extend_from_slice(&payload[..first]);
+        let mut off = first;
+        while off < payload.len() {
+            out.push(0xC0 | (csid as u8));
+            if ext {
+                out.extend_from_slice(&delta.to_be_bytes());
+            }
+            let n = std::cmp::min(chunk_size as usize, payload.len() - off);
+            out.extend_from_slice(&payload[off..off + n]);
+            off += n;
+        }
+        out
+    }
+
     fn decode_output_messages(bytes: Vec<u8>) -> Vec<RtmpMessage> {
         let mut reader = RtmpChunkReader::new();
         let mut msgs = Vec::new();
@@ -2071,6 +2143,37 @@ mod tests {
         r2.set_chunk_size(4096).unwrap();
         assert_eq!(r2.chunk_size(), 4096);
         assert!(r2.set_chunk_size(0).is_err());
+    }
+
+    #[test]
+    fn snapshot_for_control_preserves_csid_header_state() {
+        let mut main = RtmpChunkReader::new();
+        main.set_chunk_size(4096).unwrap();
+        let fmt0 = server_message(3, 20, 7, 100, vec![1, 2, 3], 4096);
+        let mut cur = Cursor::new(fmt0);
+        let m0 = main.read_message(&mut cur).unwrap();
+        assert_eq!(m0.timestamp, 100);
+        assert_eq!(m0.message_stream_id, 7);
+
+        let mut snap = main.snapshot_for_control();
+        assert_eq!(snap.chunk_size(), 4096);
+        assert_eq!(snap.bytes_read(), 0);
+        let fmt1 = fmt1_message(3, 50, 4, &[0, 0, 0, 0, 0, 1], 4096);
+        let mut cur2 = Cursor::new(fmt1);
+        let m1 = snap.read_message(&mut cur2).unwrap();
+        assert_eq!(m1.timestamp, 150);
+        assert_eq!(m1.message_stream_id, 7);
+        assert_eq!(m1.message_type_id, 4);
+        assert_eq!(m1.payload, vec![0, 0, 0, 0, 0, 1]);
+    }
+
+    #[test]
+    fn fmt1_without_prior_state_is_rejected() {
+        let mut r = RtmpChunkReader::new();
+        let fmt1 = fmt1_message(3, 50, 4, &[0, 0, 0, 0, 0, 1], 128);
+        let mut cur = Cursor::new(fmt1);
+        let err = r.read_message(&mut cur).unwrap_err();
+        assert!(err.contains("fmt1 sin mensaje previo"), "{err}");
     }
 
     #[test]
@@ -2559,6 +2662,41 @@ mod tests {
         }));
         assert!(out_msgs.iter().any(|m| m.message_type_id == 3));
         assert!(out_msgs.iter().any(|m| m.message_type_id == 9));
+    }
+
+    #[test]
+    fn control_reader_inherits_csid3_header_from_command_phase() {
+        let url = parse_rtmp_url("rtmp://127.0.0.1:1935/live/test").unwrap();
+        let (transport, state) = SharedTransport::new();
+        let mut client = RtmpClient::new(transport);
+        preload_publish_responses(&state);
+        let sid = client.connect_and_publish(&url).unwrap();
+        assert_eq!(sid, 1);
+
+        // El servidor ya envió fmt0 en csid3 durante los comandos (publish
+        // responses); ahora envía fmt1 en el mismo csid3 heredando su header.
+        let fmt1 = fmt1_message(3, 50, 4, &[0, 0, 0, 0, 0, 1], 128);
+        {
+            let (lock, cv) = &*state;
+            let mut st = lock.lock().unwrap();
+            st.data.extend(fmt1);
+            cv.notify_all();
+        }
+        let mut saw = false;
+        for _ in 0..400 {
+            client.process_control_events().unwrap();
+            if client.control_stats().0 >= 1 {
+                saw = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(saw, "stats={:?}", client.control_stats());
+        assert!(client.control_stats().0 >= 1);
+        client
+            .write_tag(FLV_TAG_VIDEO, 0, &[0x17, 0x00, 0x00, 0x00, 0x00])
+            .unwrap();
+        client.close().unwrap();
     }
 
     #[test]
