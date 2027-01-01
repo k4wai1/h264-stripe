@@ -248,20 +248,126 @@ Se probaron dos presupuestos por franja:
   `veryfast` 761.3/962.7 ms; PSNR 51.703552 vs 50.301884, SSIM 0.996943 vs
   0.995800, con vídeo total ~3.00 Mbps.
 
+## Preparación para VPS efímero: `{rand10}`, `--loop-audio` y `real_10s_600`
+
+### Código y artefactos
+
+- Commits `1141057` (runner POSIX) y `3d37d3f` (`{rand10}`, `--rand-seed` y
+  `--loop-audio`), exclusivamente en `exp/integration-live`.
+- CI `exp-build` run `53182134548` verde; 85 tests unitarios superados. Cero
+  dependencias nuevas y `#![forbid(unsafe_code)]` conservado.
+- `h264-stripe` CI: 1,192,744 bytes, SHA-256
+  `43c9deaa8a5ee0f660435220e4d54caceef7f6b0f10f347a85ed3f017006f6cf`,
+  ELF static-PIE; `ldd` no muestra librerías dinámicas.
+- Decoder `7d63fbc26b43924509f03a68241796a64bbac4444b7900ddb3d2dabdfdbdb3f4`
+  y x264 `5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64`,
+  sin recompilar. El x264 enlaza dinámicamente con musl; el destino Alpine
+  provee `/lib/ld-musl-x86_64.so.1`.
+- `{rand10}` usa splitmix64 propio, alfabeto `A-Z0-9`, diez caracteres por chunk
+  global de 2 s, también entre vueltas. Con seed 42, el primer valor observado
+  fue `BTSA8GB6BC`; el crop final se revisó visualmente sin halos apreciables.
+- `--loop-audio` es opt-in y solo para mux Rust: rebobina el mismo ADTS, valida
+  ASC, emite un único sequence header y mantiene `frame_idx`/DTS enteros y
+  monótonos. La granularidad documentada es
+  `431*1024/44100 = 10.007800454 s` por vuelta.
+
+### Selección de fuente y audio: hallazgos
+
+- El clip opcional `test_720p_10s.mp4` se descartó como asset final: es 60 fps,
+  mayoritariamente negro y su AAC tiene **6.35833 s de silencio inicial**. Queda
+  preservado como alternativa ignorada en `real_10s_600_kuro_alternate/`.
+- Se usó el segmento **10–20 s** de `real_clip/source_720p_30s.mp4`, normalizado
+  a 1280×720, 24 fps, 240 frames/10.000 s. Los segmentos 0–10 y 20–30 se
+  descartaron tras prepararlos: 1968.793 y 1554.390 kbps de vídeo,
+  respectivamente, fuera del total objetivo al añadir AAC.
+- Asset final: GOP 48, deblock idc2, 600 kbps/franja, **1851.554 kbps** de vídeo
+  en `top+mid+bot+sps_pps`. SHA-256 del manifiesto:
+  `b0796f7fc44b3ec8e5d53e856afab79c635c8a04984333dc28c2f7275e0ba9a0`.
+- El AAC final es una señal continua de 439.956813732599 Hz, 4403 ciclos por
+  vuelta, AAC-LC 44.1 kHz estéreo/~160 kbps. Se seleccionó una sección interna
+  de una codificación más larga para evitar priming/padding en los bordes:
+  431 tramas, 203,121 bytes, SHA-256
+  `b532776550839f9f1a29340e8d60e506b3d3ad790f83d6d03560f362a4b66800`.
+
+### Aislamiento local en CPU 0
+
+Dos FLV locales serializados (`noop` y texto), `--loop 3 --loop-audio`,
+`taskset -c 0`, seed 42 y perfil `veryfast:10`:
+
+- 720 frames por salida; las **8 zonas Y/C** dieron `max_abs=0`,
+  `frames_con_diff=0`, `nonzero=0`, `PSNR=inf` y `drift=no`.
+- Texto: `encode_ms` mediana/p95/máximo **641.9/755.3/760.3 ms**.
+- FFmpeg y `ffprobe -v warning`: stderr vacío. Evidencia en
+  `real_10s_600/validation/`.
+
+### Prueba RTMP loopback de 120 s en CPU 0
+
+Cliente fijado con `taskset -c 0`; monitor del árbol cada 20 ms y probe fuera de
+esa CPU. URL válida `/live/stream`, ventana Ack 262144 y Ping tras 3000 mensajes
+de media. La ejecución `run1` no emitió por una URL incompleta del orquestador;
+todos los datos siguientes pertenecen exclusivamente a `run2`.
+
+| Métrica | Resultado |
+|---|---:|
+| rc cliente / probe | 0 / 0 |
+| Wall | 120.495 s |
+| Chunks | 60 consecutivos |
+| `encode_ms` med/p95/máx | **613.6 / 715.7 / 730.6 ms** |
+| Holgura del máximo bajo 2000 ms | 1269.4 ms |
+| CPU medida (árbol wrapper) | 39.2% de un núcleo |
+| RSS pico/mediano/p95 | 20456 / 8396 / 19864 kB |
+| PSS pico/mediano/p95 | 19863 / 8392 / 19250 kB |
+| Muestras del monitor | 5299 en 120.184 s |
+| Vídeo | 28,041,560 B; 1869.437 kbps |
+| FLV capturado | 30,584,345 B; **2038.956 kbps** |
+| `acks_sent` / `ping_responses` | **1 / 1** |
+| `control_msgs` | 14573 |
+| `pace_lag_ms` máximo/final | 629 / **0** |
+| Pacing final | target 120000 ms; slept 1967 ms; lag 0 |
+
+- FLV válido: 2880 frames de vídeo, **60 keyframes** exactamente cada 2000 ms,
+  DTS de vídeo exactos y timestamps globales no decrecientes.
+- Audio: **5168 tramas raw + un único sequence header**, DTS estrictamente
+  crecientes y exactos; última DTS 119977 ms. Once rebobinados completos.
+- Continuidad del audio capturado: RMS interno mín/med/máx
+  8415.83/8482.97/8553.43; en los 11 bordes, salto 752 frente a delta local
+  máximo 754, sin discontinuidad anómala. Sin silencios >=50 ms a -50 dB.
+- `ffmpeg -v error` y `ffprobe -v warning`: ambos stderr vacíos.
+- SHA-256 del FLV: `7e4f8a8dd099ede24a2bf9cb66da4f185de1febd93b60654de2387c31d00704c`.
+  Evidencia en `real_10s_600/loopback_120s_run2/`.
+
+### Bundle y smoke en directorio limpio
+
+- `benchmarks/work/integration/vps-test-bundle.tar.gz`: **4,230,951 bytes**,
+  SHA-256 `d9cc91967dd833fdd85602f1b7abea75d5546c7d7d98f1ca15e60eb5a50095cb`.
+- Contiene exactamente 11 archivos: tres binarios, cinco archivos del asset,
+  AAC, runner y `SHA256SUMS`; sin logs, temporales ni patrón de clave.
+- Smoke desde tarball extraído en directorio limpio: `sha256sum -c` OK,
+  `LOOPS=2 RAND_SEED=42 PIN_CPU=1 ./run_vps_test.sh local`, rc 0, 480 frames,
+  FFmpeg/ffprobe limpios. El sampler registró `h264-stripe`,
+  `h264-stripe-dec` y `x264-stripe-enc`.
+- En salida FLV local el pipeline informa `pacing=off`; `LOOPS` define la
+  duración del contenido. En modo `yt` RTMP el pacing está activo.
+- Evidencia en `vps-test-smoke2/` y `vps-test-final-verify/`.
+
+**No se emitió a YouTube en esta tanda.** La Prueba C con este asset queda
+pendiente de una autorización explícita posterior.
+
 ## Recomendación
 
 - Aceptar `exp/mid-rc-tuning` con perfil `veryfast:10` para `mid` en vivo.
 - Aceptar `exp/slim-decoder` con el binario estático musl y el framing final.
 - Aceptar `exp/rust-flv-muxer` para FLV local y RTMP sin TLS sobre loopback;
-  antes de uso real con YouTube quedan fuera de alcance la validación contra
-  YouTube, RTMPS/TLS y reconexión automática.
+  la Prueba B previa de 120 s contra YouTube también fue satisfactoria.
+  RTMPS/TLS y reconexión automática siguen fuera de alcance. La Prueba C con
+  `real_10s_600` queda pendiente y no se ejecutó en esta tanda.
 - Integrar las tres ramas en `exp/integration-live`; no fusionar a `main` sin
   revisión humana y sin rotar/verificar credenciales de emisión.
 
 ## Reproducibilidad y límites
 
-- Compilaciones y tests unitarios: GitHub Actions; no se hicieron builds
-  release/musl ni FFmpeg locales.
+- Binarios release/musl obtenidos únicamente de GitHub Actions. FFmpeg se usó
+  para preparar assets y validar decodificación, no para compilar esos binarios.
 - Benchmarks locales ejecutados en serie, con `TMPDIR` propio y artefactos CI
   verificados por SHA-256, `file` y `ldd`.
 - `route1_report.md`, `route2_report.md` y `route2_asm_report.md` permanecen
