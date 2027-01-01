@@ -5,7 +5,8 @@ Fecha: 2027-01-01 (UTC)
 Rama: `exp/slim-decoder` · base `v0.1.0-live-ok` (`081e8f2b2233e05e664489f90efadc0ee0751b44`)
 Commits de esta fase:
 - `c50d378` — adaptador Rust, wrapper C, workflows y scripts de validación.
-- `44fa8411e7bfe506a557b45e60a1763ad3116f13` — corrección de préstamo en el contador de frames por chunk (CI verde final).
+- `44fa8411e7bfe506a557b45e60a1763ad3116f13` — corrección de préstamo en el contador de frames por chunk (CI verde).
+- `9e1e22035eee82259259c9d75533901aaba075af` — informe inicial y artifacts finales verificados de `exp-build`/`build-slim-decoder`.
 
 No se tocaron `route1_report.md`, `route2_report.md`, `route2_asm_report.md`, `main`, `hola`, tags, PRs, `YT_KEY` ni YouTube. No se recompiló x264.
 
@@ -54,14 +55,17 @@ Workflows:
   Enlaza `h264-stripe-dec` con `cc -static` contra las libs estáticas musl, aplica `strip --strip-all`, verifica `file` estático, ausencia de `glibc|ld-linux|libc.so.6`, `ldd`, ausencia de `PT_INTERP` (`readelf -l`), genera `dist/SHA256SUMS` y sube artifact `h264-stripe-dec-musl` (`dist/h264-stripe-dec`, `dist/SHA256SUMS`). No compila x264.
 - Verificación CI registrada: `x86 assembler: nasm` (NASM 2.16.03), objetos `X86ASM` de `libavcodec/x86` generados y comprobados con `find`.
 
-### Resultados CI (commit `44fa8411e7bfe506a557b45e60a1763ad3116f13`)
+### Resultados CI (commit `9e1e22035eee82259259c9d75533901aaba075af`)
 
 | workflow | run ID | estado | artifact |
 |---|---:|---|---|
-| `exp-build` | `53155196524` | success | `h264-stripe-musl` |
-| `build-slim-decoder` | `53155196521` | success | `h264-stripe-dec-musl` |
+| `exp-build` | `53155570670` | success | `h264-stripe-musl` |
+| `build-slim-decoder` | `53155570663` | success | `h264-stripe-dec-musl` |
 
-Nota: el primer run de `exp-build` (`53155006818`) falló por un error de préstamo Rust en el contador de frames del chunk; se corrigió en `44fa841` y el run `53155196524` quedó verde. El primer run de `build-slim-decoder` (`53155006987`) también quedó verde.
+Los artifacts locales se descargaron de nuevo desde estos runs finales (headSha `9e1e22035eee82259259c9d75533901aaba075af`) y se verificaron con `sha256sum -c`, `file` y `ldd`. Sus SHA256 y tamaños coinciden exactamente con los de los runs previos `53155196524`/`53155196521` (commit `44fa8411e7bfe506a557b45e60a1763ad3116f13`):
+- `h264-stripe-dec`: `98b32e501ed08b2a7c0ac8e49f289dbe91bef8324f5a1eeeecfd064d787dba9f`, 1,631,680 bytes.
+- `h264-stripe`: `d11a0abe2673a566599da8b3184f08c8f0216859257fbc1025f0c40834a045b6`, 1,041,192 bytes.
+El binario Rust no cambió, por lo que se mantiene el mismo artefacto verificado.
 
 Fuente FFmpeg:
 - versión: `n6.1.6` (tarball oficial `ffmpeg-6.1.6.tar.xz`)
@@ -80,11 +84,11 @@ Artifacts descargados y verificados en `benchmarks/work/exp_slim/ci-bin/` (ignor
 Comandos CI usados:
 ```bash
 gh run list --branch exp/slim-decoder
-gh run watch 53155196524 --exit-status
-gh run watch 53155196521 --exit-status
-gh run view 53155196521 --log
-gh run download 53155196521 --dir benchmarks/work/exp_slim/ci-bin --name h264-stripe-dec-musl
-gh run download 53155196524 --dir benchmarks/work/exp_slim/ci-bin/h264-stripe --name h264-stripe-musl
+gh run watch 53155570670 --exit-status
+gh run watch 53155570663 --exit-status
+gh run view 53155570663 --log
+gh run download 53155570663 --dir benchmarks/work/exp_slim/ci-bin --name h264-stripe-dec-musl
+gh run download 53155570670 --dir benchmarks/work/exp_slim/ci-bin/h264-stripe --name h264-stripe-musl
 ```
 
 ## Tests unitarios ligeros
@@ -100,19 +104,31 @@ gh run download 53155196524 --dir benchmarks/work/exp_slim/ci-bin/h264-stripe --
 
 Scripts versionados:
 - `scripts/slim_decoder_protocol_test.py`: cliente `HSD1` que compara frame a frame contra `ffmpeg -f rawvideo -pix_fmt yuv420p`, reutiliza PID en 720p→720p, reinicia en cambio de geometría (720p↔1080p) y verifica `FLUSH` sin frames extra.
-- `scripts/slim_decoder_metrics.py`: `compare` (bit-exacto frame a frame de dos flujos) e `iso` (8 zonas top/bot guard/estricta Y/C, PSNR, `frames_con_diff`, `max_abs_por_gop` y deriva; exige cero exacto).
+- `scripts/slim_decoder_metrics.py`: `compare` (bit-exacto frame a frame de dos flujos), `iso` (8 zonas top/bot guard/estricta Y/C, PSNR, `frames_con_diff`, `max_abs_por_gop` y deriva; exige cero exacto) y `stream-check` (decode limpio con `ffmpeg -v error -f null -`, conteo de frames/keyframes con `ffprobe` y verificación de intervalo exacto de keyframes, p.ej. 2880 frames / 60 keyframes / 48 frames = 2 s).
 - `scripts/monitor_proc_tree.py`: muestrea RSS/PSS del árbol `/proc` (pico, mediana, p95, ratio pico/mediana, wall).
-- `scripts/parse_splice_telemetry.py`: parsea `[telemetry]` (`encode_ms` min/mediana/p95/máx/primero/último/deriva/rango/salto máximo, RSS por rol) y resumen del monitor.
-- `scripts/run_slim_decoder_validation.sh`: orquestación serializada de prepare (si faltan assets), extracción Annex B, bit-exactitud full/mid en los tres fixtures, transiciones/reinicio, splice baseline vs slim, aislamiento 8 zonas, RSS/PSS y `encode_ms`/deriva.
+- `scripts/parse_splice_telemetry.py`: parsea `[telemetry]` (`encode_ms` min/mediana/p95/máx/primero/último/deriva/rango/salto máximo, RSS por rol), `--chunks-per-loop`/`--expect-chunks` para deriva entre loops y resumen del monitor.
+- `scripts/run_slim_decoder_validation.sh`: orquestación serializada de dos fases (por defecto AMBAS):
+  - fase corta: extracción Annex B, bit-exactitud full/mid en los tres fixtures, transiciones/reinicio, splice baseline `--decoder-bin ffmpeg` vs slim con el mismo asset/noop, `blink` adicional y `text` aprobado (`--text-bg transparent --dynamic-text --deblock-idc2 --region 0,16,480,32 --text 'EN VIVO · #{chunk} · {time}'`), aislamiento 8 zonas, RSS/PSS y `encode_ms`/deriva;
+  - fase larga: 120 s (`--loop 12`) sobre el asset base 720p de solo lectura, baseline vs slim con el mismo texto transparente/dinámico, comparación bit-exacta de archivo o píxeles frame a frame, `stream-check` de 2880 frames / 60 keyframes / intervalos 2 s / decode limpio, RSS/PSS pico/estable y `encode_ms` mediana/p95/máx con deriva entre loops.
+  - assets: `stress_motion_720p` usa por defecto `ROOT/benchmarks/work/yt_lite/asset` (solo lectura, 980 kbps, deblock idc2) sin recrearlo; `norm_720p` y `stress_motion_1080p` usan `ASSET_DIR_NORM`/`ASSET_DIR_1080` (o `$WORK_DIR/assets/...`) y `PREPARE_BIN` si hay que prepararlos con `--bitrate 980 --deblock boundary`; se registran SHA256 del manifiesto y de las franjas, y nunca se escribe a través de symlinks.
+  - variables de acotado para depuración: `RUN_SHORT=0/1`, `RUN_LONG=0/1`, `SHORT_FIXTURES=...`, `SHORT_MODES=...`, `LONG_LOOPS=12`; los valores por defecto ejecutan fase corta y larga completas.
 
-Comando principal (cuando el orquestador haya construido `target/release/h264-stripe`):
+Comando principal (cuando el orquestador haya construido `target/release/h264-stripe`; ejecuta fase corta y larga por defecto):
 ```bash
 H264_STRIPE_BIN="$PWD/target/release/h264-stripe" \
+PREPARE_BIN="$PWD/target/release/h264-stripe" \
 SLIM_DEC="$PWD/benchmarks/work/exp_slim/ci-bin/h264-stripe-dec" \
 X264_BIN="$PWD/bin/x264-stripe-enc" \
-FFMPEG=ffmpeg \
+FFMPEG=ffmpeg FFPROBE=ffprobe \
 TASKSET="taskset -c 0" \
 ./scripts/run_slim_decoder_validation.sh
+```
+
+Ejemplos de acotado para depuración (no son el comando principal):
+```bash
+RUN_SHORT=1 RUN_LONG=0 SHORT_FIXTURES=stress_motion_720p SHORT_MODES=text \
+  ./scripts/run_slim_decoder_validation.sh
+RUN_SHORT=0 RUN_LONG=1 LONG_LOOPS=2 ./scripts/run_slim_decoder_validation.sh
 ```
 
 Comandos individuales equivalentes:
@@ -139,9 +155,10 @@ El script de validación usa `--decoder-bin ffmpeg` explícito para el baseline 
 
 ## Validación local serializada: PENDIENTE
 
-No se ejecutaron `cargo build/test`, release, musl, benchmarks ni validaciones locales pesadas en este subagente (solo CI remota y verificación de artifacts). El orquestador debe ejecutar de forma serializada `scripts/run_slim_decoder_validation.sh` y completar aquí:
+No se ejecutaron `cargo build/test`, release, musl, benchmarks ni validaciones locales pesadas en este subagente (solo CI remota y verificación de artifacts). El orquestador debe ejecutar de forma serializada `scripts/run_slim_decoder_validation.sh` (por defecto fase corta + fase larga) y completar aquí:
 - bit-exactitud frame a frame vs FFmpeg n6.1.6 en `stress_motion_720p`, `norm_720p`, `stress_motion_1080p` (full y `mid`);
 - transiciones 720p→720p (mismo PID) y reinicio por geometría (PID nuevo);
-- aislamiento cero en 8 zonas para `blink` y `text`;
-- RSS/PSS pico y estable, `encode_ms` y deriva por chunk;
+- modo `text` aprobado (transparente/dinámico, región `0,16,480,32`, plantilla `EN VIVO · #{chunk} · {time}`, deblock idc2) y `blink` adicional; aislamiento cero en 8 zonas;
+- fase larga de 120 s (`loop=12`) sobre el asset base 720p: salida baseline vs slim bit-exacta o píxeles, 2880 frames / 60 keyframes / intervalos 2 s / decode limpio;
+- RSS/PSS pico y estable, `encode_ms` mediana/p95/máx y deriva entre chunks/loops;
 - cualquier incidencia/ajuste de flags o del protocolo.

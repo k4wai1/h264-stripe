@@ -11,7 +11,13 @@ Subcomandos:
       Aislamiento en 8 zonas (top/bot, guard/estricta, Y/C) y deriva por GOP.
       Salida 0 solo si las 8 zonas tienen max_abs=0 y frames_con_diff=0.
 
-Requiere `ffmpeg` local (n6.1.6 para la validación del orquestador).
+  stream-check --input out.h264 --expect-frames 2880 --expect-keyframes 60 \
+      --fps 24 --expect-key-interval-s 2.0
+      Verifica decode limpio con `ffmpeg -v error -f null -`, cuenta frames y
+      keyframes con ffprobe y comprueba que los keyframes empiezan en 0 y están
+      espaciados exactamente el intervalo esperado (48 frames = 2 s a 24 fps).
+
+Requiere `ffmpeg`/`ffprobe` locales (n6.1.6 para la validación del orquestador).
 """
 import argparse
 import math
@@ -173,6 +179,61 @@ def cmd_iso(args):
     return 0 if ok else 1
 
 
+def cmd_stream_check(args):
+    dec = subprocess.run(
+        [args.ffmpeg, "-v", "error", "-i", args.input, "-f", "null", "-"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    dec_err = dec.stderr.decode("utf-8", "replace").strip()
+    decode_ok = dec.returncode == 0 and dec_err == ""
+    pr = subprocess.run(
+        [
+            args.ffprobe, "-v", "error", "-f", "h264", "-select_streams", "v:0",
+            "-show_frames", "-show_entries", "frame=key_frame",
+            "-of", "csv=p=0", args.input,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    probe_err = pr.stderr.strip()
+    probe_ok = pr.returncode == 0 and probe_err == ""
+    vals = []
+    if probe_ok:
+        for line in pr.stdout.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            vals.append(s.split(",")[0].strip())
+    frames = len(vals)
+    keys = [i for i, v in enumerate(vals) if v == "1"]
+    key_count = len(keys)
+    expected_interval_frames = round(args.fps * args.expect_key_interval_s)
+    intervals = [b - a for a, b in zip(keys, keys[1:])]
+    interval_s = [d / args.fps for d in intervals]
+    first_key = keys[0] if keys else None
+    intervals_ok = bool(intervals) and all(d == expected_interval_frames for d in intervals)
+    ok = (
+        decode_ok
+        and probe_ok
+        and frames == args.expect_frames
+        and key_count == args.expect_keyframes
+        and first_key == 0
+        and intervals_ok
+    )
+    print(
+        f"stream-check: input={args.input} decode_ok={decode_ok} decode_err={dec_err!r} "
+        f"probe_ok={probe_ok} probe_err={probe_err!r} frames={frames} "
+        f"keyframes={key_count} first_key_frame={first_key} "
+        f"key_interval_frames={expected_interval_frames} "
+        f"observed_interval_frames={sorted(set(intervals))} "
+        f"observed_interval_s={[round(x, 6) for x in sorted(set(interval_s))]} "
+        f"{'STREAM_OK' if ok else 'FAILED'}"
+    )
+    return 0 if ok else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -195,6 +256,16 @@ def main():
     i.add_argument("--stripe-h", type=int, required=True)
     i.add_argument("--expect-frames", type=int, default=None)
     i.set_defaults(func=cmd_iso)
+
+    s = sub.add_parser("stream-check")
+    s.add_argument("--ffmpeg", default="ffmpeg")
+    s.add_argument("--ffprobe", default="ffprobe")
+    s.add_argument("--input", required=True)
+    s.add_argument("--expect-frames", type=int, required=True)
+    s.add_argument("--expect-keyframes", type=int, required=True)
+    s.add_argument("--fps", type=float, default=24.0)
+    s.add_argument("--expect-key-interval-s", type=float, default=2.0)
+    s.set_defaults(func=cmd_stream_check)
 
     args = ap.parse_args()
     return args.func(args)

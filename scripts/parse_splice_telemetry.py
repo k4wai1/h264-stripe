@@ -33,6 +33,8 @@ def main():
     ap.add_argument("--telemetry-log", required=True)
     ap.add_argument("--monitor-json", default=None)
     ap.add_argument("--json-out", default=None)
+    ap.add_argument("--chunks-per-loop", type=int, default=0)
+    ap.add_argument("--expect-chunks", type=int, default=None)
     args = ap.parse_args()
 
     rows = []
@@ -50,6 +52,12 @@ def main():
                     "rss_dec_mb": float(m.group(7)),
                 })
     summary = {"chunks": len(rows)}
+    if args.expect_chunks is not None and len(rows) != args.expect_chunks:
+        print(
+            f"telemetry: chunks={len(rows)} != esperados {args.expect_chunks}",
+            file=sys.stderr,
+        )
+        return 1
     if rows:
         enc = [r["encode_ms"] for r in rows]
         se = sorted(enc)
@@ -75,6 +83,37 @@ def main():
                 "last": vals[-1],
             }
         summary["bytes_total"] = sum(r["bytes"] for r in rows)
+        if args.chunks_per_loop > 0:
+            cpl = args.chunks_per_loop
+            groups = []
+            for start in range(0, len(rows), cpl):
+                part = rows[start:start + cpl]
+                enc = [r["encode_ms"] for r in part]
+                groups.append({
+                    "loop": len(groups) + 1,
+                    "chunks": len(part),
+                    "encode_ms_mean": statistics.fmean(enc),
+                    "encode_ms_median": statistics.median(enc),
+                    "encode_ms_max": max(enc),
+                    "bytes": sum(r["bytes"] for r in part),
+                })
+            means = [g["encode_ms_mean"] for g in groups]
+            medians = [g["encode_ms_median"] for g in groups]
+            steps = [abs(means[i] - means[i - 1]) for i in range(1, len(means))]
+            summary["loops"] = {
+                "count": len(groups),
+                "chunks_per_loop": cpl,
+                "encode_ms_mean_per_loop": means,
+                "encode_ms_median_per_loop": medians,
+                "first_mean": means[0],
+                "last_mean": means[-1],
+                "drift_last_minus_first": means[-1] - means[0],
+                "median_drift_last_minus_first": medians[-1] - medians[0],
+                "range_max_minus_min": max(means) - min(means),
+                "max_abs_step": max(steps) if steps else 0.0,
+                "median_of_loop_means": statistics.median(means),
+                "groups": groups,
+            }
 
     if args.monitor_json:
         with open(args.monitor_json, "r", encoding="utf-8") as f:
@@ -108,6 +147,21 @@ def main():
         )
     else:
         print("telemetry: sin líneas [telemetry]")
+    if "loops" in summary:
+        lp = summary["loops"]
+        print(
+            "loops: count={} chunks_per_loop={} mean_first={:.2f} mean_last={:.2f} "
+            "drift_last_minus_first={:.2f} median_drift_last_minus_first={:.2f} "
+            "range={:.2f} max_step={:.2f} median_of_means={:.2f}".format(
+                lp["count"], lp["chunks_per_loop"], lp["first_mean"], lp["last_mean"],
+                lp["drift_last_minus_first"], lp["median_drift_last_minus_first"],
+                lp["range_max_minus_min"], lp["max_abs_step"],
+                lp["median_of_loop_means"],
+            )
+        )
+        print(
+            "loops.encode_ms_mean=" + ",".join(f"{v:.2f}" for v in lp["encode_ms_mean_per_loop"])
+        )
     if "monitor" in summary:
         m = summary["monitor"]
         rss = m.get("rss") or {}
