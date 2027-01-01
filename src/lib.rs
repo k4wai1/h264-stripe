@@ -4,6 +4,7 @@ pub mod bench;
 pub mod bench_route2;
 pub mod bitstream;
 pub mod encoder;
+pub mod flv;
 pub mod font8x16;
 pub mod inspect;
 pub mod manifest;
