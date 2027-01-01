@@ -219,8 +219,11 @@ def build_mid_chunks(asset_dir, chunk_frames, mode):
         for start in range(0, len(frames), chunk_frames):
             count = min(chunk_frames, len(frames) - start)
             start_byte = 0 if start == 0 else frames[start - 1]["offset"] + frames[start - 1]["length"]
-            last = frames[start + count - 1]
-            end_byte = last["offset"] + last["length"]
+            if start + count == len(frames):
+                end_byte = len(data)  # incluye cualquier trailing final
+            else:
+                last = frames[start + count - 1]
+                end_byte = last["offset"] + last["length"]
             if not (0 <= start_byte <= end_byte <= len(data)):
                 raise ProtocolError(
                     f"rango fixed inválido {start_byte}..{end_byte} para {mid_path}"

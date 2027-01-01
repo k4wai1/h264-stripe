@@ -11,11 +11,14 @@
  *   app -> dec:
  *     'C' u32 w, u32 h, u8 pix(0=yuv420p), u8 reserved(0)  -> 'A'
  *     'D' u8 flags, u32 len, len bytes Annex B              -> ('F'*) 'A'
- *         flags bit0 = END_OF_CHUNK: flush del parser al final del chunk.
- *         Los paquetes que el parser entrega sin ninguna NAL VCL (solo
- *         SPS/PPS/AUD/SEI, típicos de un flush de frontera de chunk) no son
- *         imágenes y se filtran antes de avcodec_send_packet; los paquetes con
- *         VCL se envían sin ignorar errores del decoder.
+ *         flags bit0 = END_OF_CHUNK: flush del parser al final del chunk y
+ *         cierre/reinit del parser (no del AVCodecContext) para poder seguir
+ *         alimentando chunks; av_parser_parse2(NULL,0) deja el parser en EOF
+ *         y la API exige un parser nuevo para datos nuevos. Los paquetes que
+ *         el parser entrega sin ninguna NAL VCL (solo SPS/PPS/AUD/SEI, típicos
+ *         de un flush de frontera de chunk) no son imágenes y se filtran antes
+ *         de avcodec_send_packet; los paquetes con VCL (incluido SPS/PPS+slice)
+ *         se envían sin ignorar errores del decoder.
  *     'F'                                                    -> ('F'*) 'A'
  *         drena parser/decoder y reinicia estado conservando config
  *     'Q'                                                    -> exit(0)
@@ -317,7 +320,7 @@ static void decode_bytes(Decoder *d, const uint8_t *data, size_t len) {
             if (used < 0) die_av("av_parser_parse2", used);
             if (used == 0) {
                 if (out_size <= 0) {
-                    die_msg("av_parser_parse2 no consumió entrada (%d bytes restantes)", remaining);
+                    die_msg("av_parser_parse2 no consumió entrada (%d bytes restantes; parser en EOF sin reset?)", remaining);
                 }
                 if (++stalls > 16) {
                     die_msg("av_parser_parse2 sin progreso (%d bytes restantes)", remaining);
@@ -333,6 +336,15 @@ static void decode_bytes(Decoder *d, const uint8_t *data, size_t len) {
     }
 }
 
+static void reset_parser(Decoder *d) {
+    if (d->parser) {
+        av_parser_close(d->parser);
+        d->parser = NULL;
+    }
+    d->parser = av_parser_init(AV_CODEC_ID_H264);
+    if (!d->parser) die_msg("av_parser_init(H.264) falló al reiniciar parser");
+}
+
 static void flush_parser(Decoder *d) {
     for (int guard = 0; guard < 16; guard++) {
         uint8_t *out = NULL;
@@ -343,6 +355,12 @@ static void flush_parser(Decoder *d) {
         if (out_size <= 0) break;
         feed_packet(d, out, out_size);
     }
+    /* av_parser_parse2(NULL, 0) señaliza EOF al parser: según la API de
+     * FFmpeg, tras EOF solo se permiten más llamadas con buf_size=0. Para
+     * volver a alimentar el siguiente chunk hay que cerrar y crear un parser
+     * nuevo (el AVCodecContext/estado de referencias del decoder se conserva).
+     * Sin este reset el parser devuelve used=0/out_size=0 al siguiente DATA. */
+    reset_parser(d);
 }
 
 static void flush_track(Decoder *d) {

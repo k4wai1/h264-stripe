@@ -189,10 +189,14 @@ fn mid_chunk_byte_range(
     let last = &frames[end_frame - 1];
     let last_off = last.offset as usize;
     let last_len = last.length as usize;
-    let end = last_off
+    let last_end = last_off
         .checked_add(last_len)
         .ok_or("mid_chunk_byte_range: overflow span final")?;
-    if start > end || end > data_len {
+    // El último chunk incluye cualquier byte trailing tras la última VCL para
+    // que la concatenación de chunks cubra todo el archivo; el parser/flush
+    // filtra paquetes no-VCL (p.ej. EOS/AUD) si los hubiera.
+    let end = if end_frame == frames.len() { data_len } else { last_end };
+    if start > end || end > data_len || last_end > data_len {
         return Err(format!(
             "mid_chunk_byte_range: rango {start}..{end} inválido para data_len={data_len}"
         ));
@@ -1095,7 +1099,7 @@ mod tests {
     #[test]
     fn mid_chunk_ranges_partition_at_vcl_ends_and_keep_prefixes_in_next_chunk() {
         // Layout: header[0..10), f0[10..20), f1[20..30), SPS/PPS[30..35),
-        // f2[35..45), f3[45..55), SPS/PPS[55..60), f4[60..70).
+        // f2[35..45), f3[45..55), SPS/PPS[55..60), f4[60..70), trailing[70..75).
         let frames = vec![
             test_frame(10, 10),
             test_frame(20, 10),
@@ -1103,7 +1107,7 @@ mod tests {
             test_frame(45, 10),
             test_frame(60, 10),
         ];
-        let data_len = 70;
+        let data_len = 75;
         let r0 = mid_chunk_byte_range(&frames, data_len, 0, 2).unwrap();
         let r1 = mid_chunk_byte_range(&frames, data_len, 2, 2).unwrap();
         let r2 = mid_chunk_byte_range(&frames, data_len, 4, 1).unwrap();
@@ -1111,7 +1115,8 @@ mod tests {
         // el prefijo SPS/PPS 30..35 pertenece al chunk 1.
         assert_eq!(r0, (0, 30));
         assert_eq!(r1, (30, 55));
-        assert_eq!(r2, (55, 70));
+        // El último chunk incluye el trailing final 70..75 para cubrir todo.
+        assert_eq!(r2, (55, 75));
         assert_eq!(r0.1, r1.0);
         assert_eq!(r1.1, r2.0);
         assert_eq!(r0.0, 0);
@@ -1121,7 +1126,7 @@ mod tests {
     #[test]
     fn mid_chunk_ranges_240_frames_48_are_contiguous_and_cover_file() {
         let mut frames = Vec::new();
-        let mut pos = 4usize; // prefijo inicial
+        let mut pos = 4usize; // prefijo inicial SPS/PPS/SEI
         for i in 0..240usize {
             if i % 48 == 0 && i > 0 {
                 pos += 35; // SPS/PPS de prefijo del siguiente IDR
@@ -1130,7 +1135,7 @@ mod tests {
             frames.push(test_frame(pos, len));
             pos += len;
         }
-        let data_len = pos;
+        let data_len = pos + 9; // trailing final tras la última VCL
         let mut prev_end = 0usize;
         let mut total_frames = 0usize;
         for start in (0..240).step_by(48) {
@@ -1138,7 +1143,12 @@ mod tests {
             let (s, e) = mid_chunk_byte_range(&frames, data_len, start, count).unwrap();
             assert_eq!(s, prev_end);
             let last = &frames[start + count - 1];
-            assert_eq!(e, last.offset as usize + last.length as usize);
+            let last_end = last.offset as usize + last.length as usize;
+            if start + count == frames.len() {
+                assert_eq!(e, data_len);
+            } else {
+                assert_eq!(e, last_end);
+            }
             prev_end = e;
             total_frames += count;
         }
@@ -1153,5 +1163,7 @@ mod tests {
         assert!(mid_chunk_byte_range(&frames, 30, 1, 2).is_err());
         assert!(mid_chunk_byte_range(&frames, 25, 0, 2).is_err());
         assert_eq!(mid_chunk_byte_range(&frames, 30, 0, 2).unwrap(), (0, 30));
+        // Trailing final incluido en el último chunk.
+        assert_eq!(mid_chunk_byte_range(&frames, 34, 0, 2).unwrap(), (0, 34));
     }
 }
