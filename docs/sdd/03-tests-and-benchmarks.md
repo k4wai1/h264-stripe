@@ -151,6 +151,15 @@ Procedimiento sobre `fixtures/stress_motion_720p_10s.mp4` (y opcionalmente 1080p
 - Verificar logs (`env.log`, `sampler.log`, `splice.log`, `splice.rc`, `run.log`) y sampler de RSS/PSS del árbol `h264-stripe`. En modo local FLV la telemetría informa `pacing=off`; en modo yt RTMP se usa pacing.
 - **Éxito:** ejecución completa con código de salida real en `splice.rc`/`run.log` y sin secretos en los logs.
 
+### T9 — Asset v2 de N franjas, slots, fuentes y marquee (unitario/integración)
+
+- **N franjas y reparto (`prepare.rs`):** `editable_ranges_parse_and_validate` (rangos múltiplos de 16, ordenados, sin solape) y `build_stripe_plans`; reparto exacto por filas y peso en `allocation_720p_exact_and_rows`, `allocation_1080p_exact_68_rows`, `allocation_weight_renormalizes_buffers_and_is_exact` y `allocation_rejects_impossible_inputs`.
+- **Manifiesto v1/v2 (`manifest.rs`):** `manifest_v2_roundtrip`, `manifest_v2_parses_minimal_spec_fields`, `manifest_v1_defaults_to_ffmpeg_and_maps_mid_editable`, `manifest_v2_requires_audio_and_validates_stripe_partition` (partición contigua y `audio` obligatorio) y `manifest_v2_rejects_non_multiple_of_16_stripe`.
+- **Slots y marquee (`splice.rs`, `overlay.rs`):** `slot_arg_parse_splits_first_colon_and_rejects_invalid`, `slot_box_parse_and_validation_reject_duplicates_invalid_and_out_of_range`, `marquee_hold_scroll_hold_and_cycle_are_deterministic`, `marquee_continuity_across_chunks_and_loops_uses_global_frame` y `strict_clip_bitmap_outline_and_marquee_do_not_touch_outside_box`.
+- **Caché de glifos y `fontdue` (`overlay.rs`):** `glyph_cache_is_bounded_deterministic_and_reuses_entries` y `fontdue_raster_and_outline_if_system_font_available` (se omite si no hay fuente del sistema).
+- **Integración:** `tests/pipeline.rs` cubre `prepare_noop_splice_on_fixture_720p`; el validador Python de `skills/h264-stripe-asset/SKILL.md` se ejecuta contra el asset real.
+- **Éxito:** `cargo test` verde (en la verificación local del Paso 4: 103 tests de librería + 2 de pipeline) y validador estructural con rc 0.
+
 ## 3. Benchmarks y comparación justa con FFmpeg puro
 
 ### 3.1 Entorno y metodología
@@ -192,6 +201,15 @@ Render completo con overlay/texto + recodificación de todo el frame:
 - **Calidad:** PSNR/SSIM global de la salida frente a FFmpeg puro y frente a la fuente dentro de ±tolerancias razonables, sin degradación visible.
 
 Si falla el rendimiento pero la corrección de costura es correcta, la Ruta 1 sigue siendo válida: se optimiza el pipeline (preset, buffer, streaming, evitar decodificar de más) antes de considerar Ruta 2. La Ruta 2 solo se activa por fallos de corrección/aislamiento o corrupción de decodificadores.
+
+### 3.6 Experimento N franjas (Paso 4)
+
+Reporte completo: [`benchmarks/exp_n_stripes_report.md`](../../benchmarks/exp_n_stripes_report.md).
+
+- Clip real de 30 s (1280x720, 24 fps, `yuv420p`, sin audio), asset v2 de 9 franjas (4 editables, 5 buffers), `--total-bitrate-kbps 1800`, `--deblock idc2`, `taskset -c 0`, binario CI `af79004`.
+- `prepare` x264-patched: wall 250.0718 s (8.3357x), proyección 3:30 1750.502 s, asset 7,181,335 B; vídeo real 1822.724 kbps frente a 1800 teóricos. Cross-check FFmpeg por defecto: 236.1426 s (7.8714x), 7,210,619 B, 1830.568 kbps.
+- Smoke de 4 slots con mux Rust (`veryfast:10`, chunk 48): pasada completa de 30 s/15 chunks; `encode_ms` med/p95/máx 923.7/1031.9/1050.2 ms (primeros 10 s: 917.3/1031.9/1031.9 ms), todos < 2000 ms; monitor RSS/PSS pico 44,104/40,152 kB y telemetría de árbol 65.1 MiB.
+- Aislamiento de los 5 buffers alineando por índice de frame a 24 fps: `max_abs=0`, `changed_values=0` en 240 frames; decode FFmpeg de 10 s con `stderr` vacío.
 
 ## 4. Criterio de decisión Ruta 1 vs Ruta 2
 
