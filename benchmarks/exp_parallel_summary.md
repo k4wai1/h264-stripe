@@ -22,7 +22,13 @@ forma aislada en worktrees y compiladas en GitHub Actions.
 | Artefacto | Commit de build | Run CI | SHA-256 | Tamaño | Enlace |
 |---|---|---|---:|---:|---|
 | `h264-stripe` integrado | `6e4cc4f` | `exp-build` `53163314016` | `811a7cb8c663af585c4dff38b8581d2c9d434cd58efb8e1e042fdd50d171835b` | 1,180,456 B | static-pie, stripped |
+| `h264-stripe` integrado + Ack RTMP | `1e58baa` | `exp-build` `53171857525` | `54906c59ea549ffd37641af2c32970c9083591e92769c5eca038dc30afebecc1` | 1,180,456 B | static-pie, stripped |
 | `h264-stripe-dec` integrado | `6e4cc4f` | `build-slim-decoder` `53163313978` | `7d63fbc26b43924509f03a68241796a64bbac4444b7900ddb3d2dabdfdbdb3f4` | 1,631,680 B | estático musl, stripped |
+
+La prueba combinada RTMP de 120 s se midió con el binario `811a7cb8…`. El
+commit posterior `1e58baa` solo añade la comprobación de Acknowledgement por
+mensaje y el probe de ventana pequeña; la prueba local de 10 s de Ack se midió
+con el binario final `54906c59…`.
 
 `x264-stripe-enc` no se recompiló. Todos los benchmarks usan el mismo binario:
 
@@ -156,6 +162,91 @@ se elimina el FFmpeg de salida (~35–43 MB), el decoder pasa de un FFmpeg de
 ~45 MB a un wrapper persistente de ~3 MB y `mid` usa `veryfast` con el mismo
 x264 de ~6–9 MB. La mediana de `encode_ms` baja de forma clara; los máximos
 siguen por debajo del presupuesto de 2000 ms por chunk de 2 s.
+
+## Chequeos locales adicionales
+
+### Inspección visual de costuras `medium:40` vs `veryfast:10`
+
+Revisados los crops PNG y `metrics.json` de `final-1/120s` en los frames 0, 47
+y 120, con `medium` a la izquierda y `veryfast` a la derecha. Hojas generadas:
+
+- `benchmarks/work/exp_mid/seam-review/seams_0_47_120.png`
+- `benchmarks/work/exp_mid/seam-review/zoom_seams_0_47_120.png`
+
+No se observa discontinuidad visible en y=127/128 ni en y=191/192 para ninguno
+de los dos perfiles; el texto y las barras cruzan la costura sin halo ni salto
+apreciable. `veryfast` se ve ligeramente más suave en bordes finos, coherente
+con la métrica:
+
+| Perfil | PSNR mid | SSIM | Top Δmax/media | Bot Δmax/media |
+|---|---:|---:|---:|---:|
+| `medium:40` | 72.752128 | 0.999984 | 4 / 0.00555 | 4 / 0.00412 |
+| `veryfast:10` | 70.719595 | 0.999973 | 3 / 0.00890 | 5 / 0.00576 |
+
+### Regresión de un solo núcleo y default FFmpeg
+
+Dos corridas de 30 s (`--loop 3`, 720 frames, 15 keyframes) con `taskset -c 0`,
+`--mux-engine ffmpeg --out -`, `veryfast:10`, texto transparente/dinámico:
+
+| Decoder | `encode_ms` med/p95/máx | Decode H.264 | Salida |
+|---|---:|---|---|
+| slim HSD1 | 289.3 / 339.6 / **347.0 ms** | limpio, stderr vacío | 720 frames, 15 keyframes |
+| FFmpeg default | 339.9 / 414.0 / **454.7 ms** | limpio, stderr vacío | 720 frames, 15 keyframes |
+
+Ambas salidas H.264 son byte-idénticas (`b1cfdb0b…`). El default FFmpeg y
+`--out -` no regresan, y el máximo queda 1545–1653 ms por debajo de 2000 ms
+incluso en un solo núcleo. Evidencia en
+`benchmarks/work/integration/single-core-30s/`.
+
+### Acknowledgement RTMP con ventana pequeña
+
+Prueba loopback de 10 s con artifact final `54906c59…`, `WINDOW_ACK_SIZE=262144`,
+ping durante media y pacing activo:
+
+- Probe: `PING_RESPONSE_OK timestamp=0x12345678` y
+  `ACK_RECEIVED_OK seq=262150`; `window_ack_size=262144`, `ack_ok=True`,
+  `ack_fill_bytes=262278`.
+- Cliente: `acks_sent=1`, `ping_responses=1`, `control_msgs=14573`;
+  `telemetry-pace` final `target_ms=10000`, `slept_ms=1984`, `lag_ms=0`.
+- FLV válido y decode limpio: 240 frames de vídeo, 431 frames AAC, DTS exactos;
+  SHA-256 `ef4260e6…`, idéntico al FLV local canónico de 10 s.
+- El hilo escritor no se bloqueó; el Acknowledgement se emitió desde él tras
+  cruzar el umbral acumulado. Evidencia en
+  `benchmarks/work/integration/ack-loopback-10s/`.
+
+### Clip real 720p (30 s)
+
+Fuente real local: vídeo musical 1920×1080/60; se recortaron 30 s y se
+convirtieron a 1280×720/24 (720 frames) como fuente de prueba. Después se
+preparó el asset con la misma configuración de franjas (`stripe_y=128`,
+`stripe_h=64`, GOP 48, deblock idc2, x264 parcheado). El clip y assets quedan
+ignorados bajo `benchmarks/work/integration/real_clip/`.
+
+Se probaron dos presupuestos por franja:
+
+- **980 kbps/franja (nominal del asset sintético):** al ser contenido complejo
+  en las tres franjas, el total real sube a ~3.00 Mbps, fuera del objetivo live.
+- **600 kbps/franja (objetivo total real):** asset total 1.8176 Mbps; salida
+  medida ~1.83 Mbps de vídeo. Comparación válida a bitrate objetivo, 3 reps:
+
+| Perfil | `encode_ms` med/p95/máx | Wall | Vídeo total | PSNR mid | SSIM | 8 zonas |
+|---|---:|---:|---:|---:|---:|---|
+| `medium:40` | 1263.0 / 1485.9 / 1675.5 ms | 19.504 s | 1826.3 kbps | 48.981611 | 0.995122 | 8/8 |
+| `veryfast:10` | 663.1 / 820.3 / 860.8 ms | 10.613 s | 1829.7 kbps | 47.834458 | 0.993784 | 8/8 |
+
+- Tamaño del `mid.h264` original del asset: 2,258,922 B a 600 kbps/franja
+  (3,686,743 B a 980 kbps/franja). La salida total de vídeo fue 6,848,727 B vs
+  6,861,463 B: `veryfast` añadió 12,736 B imputables a `mid` (+0.19%), porque
+  top/bot se reutilizan sin recodificar.
+- `veryfast:10` reduce `encode_ms` mediana un 47.5% y máxima un 48.6% en
+  contenido real; la caída de calidad es pequeña pero medible (~1.15 dB PSNR,
+  -0.00134 SSIM) y en crops se aprecia algo más de suavidad en detalle fino,
+  sin costuras visibles. `medium` aún queda bajo 2000 ms, pero con menos margen
+  (máximo 1675.5 ms).
+- Hojas comparativas: `real_clip/visual600/real600_medium-left_veryfast-right_0_47_120.png`.
+- En 980 kbps/franja el patrón se repite: `medium` med/máx 1438.6/1686.6 ms y
+  `veryfast` 761.3/962.7 ms; PSNR 51.703552 vs 50.301884, SSIM 0.996943 vs
+  0.995800, con vídeo total ~3.00 Mbps.
 
 ## Recomendación
 

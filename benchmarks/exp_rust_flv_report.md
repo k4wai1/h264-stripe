@@ -372,7 +372,7 @@ Evidencia real:
   error claro y no intenta el listener; en hosts con `-listen` conserva el modo
   FFmpeg.
 
-### Prueba local de Acknowledgement RTMP (Window Ack Size pequeño): PENDIENTE
+### Prueba local de Acknowledgement RTMP (Window Ack Size pequeño): COMPLETADA
 
 Implementación preparada (sin resultados locales de esta prueba; el orquestador
 la ejecutará):
@@ -388,7 +388,9 @@ la ejecutará):
   escritor; test unitario de ventana pequeña/umbral/seq/cierre limpio añadido.
 - `scripts/rtmp_loopback_test.sh` expone `WINDOW_ACK_SIZE` y `ACK_TIMEOUT` y
   exige `ACK_RECEIVED_OK` cuando `WINDOW_ACK_SIZE != 0`.
-- Estado: PENDIENTE de ejecución local serializada del orquestador.
+- Estado: COMPLETADA por el orquestador con el artifact final
+  `54906c59ea549ffd37641af2c32970c9083591e92769c5eca038dc30afebecc1`
+  (commit `1e58baa`, CI `53171857525`/`53171857486`).
 
 Comando sugerido para 10 s:
 
@@ -399,20 +401,32 @@ SERVER_KIND=probe WINDOW_ACK_SIZE=262144 ACK_TIMEOUT=10 \
   LOOPS=1 MODE=text scripts/rtmp_loopback_test.sh
 ```
 
-Resultados Acknowledgement 10 s: PENDIENTE
+Resultados Acknowledgement 10 s: COMPLETADOS.
+
+- Probe: `PING_RESPONSE_OK timestamp=0x12345678`,
+  `ACK_RECEIVED_OK seq=262150`, `window_ack_size=262144`, `ack_ok=True`,
+  `ack_fill_bytes=262278`, media=673 (vídeo 241/audio432 incluyendo sequence
+  headers).
+- Cliente: `acks_sent=1`, `ping_responses=1`, `control_msgs=14573`;
+  pacing final `target_ms=10000`, `slept_ms=1984`, `lag_ms=0`.
+- FLV recibido válido y decode limpio: 240 frames de vídeo, 431 AAC, DTS
+  exactos, SHA-256 `ef4260e6…`, idéntico al FLV local canónico de 10 s.
+- El Acknowledgement se emitió desde el hilo escritor al cruzar el umbral
+  acumulado sin bloquearlo. Logs en
+  `benchmarks/work/integration/ack-loopback-10s/`.
 
 ### Estado y recomendación de integración
 
 - Probe loopback 10 s + ping: COMPLETADO.
 - Probe loopback 120 s + ping: COMPLETADO.
-- Prueba local de Acknowledgement RTMP (Window Ack Size pequeño): PENDIENTE.
+- Prueba local de Acknowledgement RTMP (Window Ack Size pequeño): COMPLETADA.
 - Listener FFmpeg: NO DISPONIBLE en este host (build `--enable-librtmp` sin
   `-listen`); no validado.
 - YouTube, RTMPS y reconexión automática: NO evaluados.
-- Recomendación de integración: el cliente/muxer Rust está listo para una prueba
-  combinada en el entorno destino (texto dinámico + audio + loop + RTMP
-  loopback/ping/pacing); la integración en producción queda SUJETA A PRUEBA
-  COMBINADA en dicho entorno. No se declara compatibilidad con YouTube.
+- Recomendación de integración: el cliente/muxer Rust está listo para prueba
+  real en el entorno destino (texto dinámico + audio + loop + RTMP
+  loopback/ping/pacing/Ack); la integración en producción queda SUJETA A PRUEBA
+  REAL. No se declara compatibilidad con YouTube.
 
 ### Comandos de validación loopback (sin YouTube ni `YT_KEY`)
 
