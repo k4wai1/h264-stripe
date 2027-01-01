@@ -8,6 +8,9 @@
 - `prepare --encoder x264-patched`: FFmpeg decodifica/cropea a YUV420p; x264 codifica cada franja y la referencia SPS/PPS por stdin.
 - `splice`: el manifiesto decide el encoder. En modo `noop` no se recodifica. En `text`/`blink`, `mid` se decodifica con FFmpeg, se pinta en Rust y se recodifica directamente con x264.
 - `manifest.json` v2: guarda `encoder`, `strict_vertical_bounds`, hashes de binario/parche y commit. Los manifiestos v1 se leen como FFmpeg.
+- `src/overlay.rs` y `src/splice.rs`: plantillas de texto dinámico (`{chunk}`, `{loop}`, `{time}`) y `{rand10}` con `--rand-seed`; `{rand10}` fuerza expansión/streaming por chunk global.
+- `src/flv.rs` y `src/rtmp.rs`: muxer FLV/RTMP en proceso; `--loop-audio` opt-in con rebobinado ADTS validado (solo muxer Rust con audio).
+- `scripts/run_vps_test.sh`: prueba VPS POSIX/BusyBox en modos `local` y `yt`, con logs y sampler RSS/PSS.
 
 ## Validación
 

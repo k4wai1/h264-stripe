@@ -229,12 +229,19 @@ Antes de empalmar, el rewriter debe comprobar y rechazar explícitamente:
 
 El encoder de `mid` (vía `ffmpeg`/`libx264` o wrapper externo) debe usar exactamente los mismos parámetros uniformes de §3, mismo `fps`, `gop`, perfil, nivel, `bf=0`, `ref=1`, deblocking coherente y, si es posible, la misma política de QP/bitrate que en `prepare`, para que el PPS unificado y la reescritura de cabeceras sigan siendo válidos. El bitstream resultante de `mid` se pasa por el rewriter Rust (§5) antes de ensamblar.
 
+### 6.4 Texto dinámico y `{rand10}`
+
+- Las plantillas de texto admiten `{chunk}` (índice global 1-based), `{loop}` (1-based), `{time}` (`MM:SS`) y `{rand10}`.
+- `{rand10}` produce exactamente 10 caracteres del alfabeto `A-Z0-9` mediante un PRNG splitmix64 propio, sin dependencias externas. `--rand-seed <u64>` fija una secuencia reproducible; sin semilla se siembra con reloj+PID.
+- Cada chunk global consume una cadena nueva, también al repetir con `--loop`. La presencia de `{rand10}` fuerza la expansión por chunk y el camino de streaming aunque `--dynamic-text` esté desactivado.
+
 ## 7. Salida y empaquetado
 
 1. **Flujo H.264 Annex B** por `stdout` o archivo `.h264`: SPS/PPS unificado + slices ensambladas en orden `top → mid → bot` para cada frame; audio AAC separado o multiplexado según el modo elegido.
 2. **Remux final opcional sin recodificar:** `ffmpeg -c:v copy -c:a copy` a `.flv`, `.mp4` o `.ts`; para RTMP, `ffmpeg -c copy -f flv rtmp://...` (o salida directa si el cliente RTMP soporta Annex B). FFmpeg construye `avcC`/extradata y timestamps a partir de SPS/PPS y del flujo Annex B; no se recodifica vídeo ni audio.
 3. **Timestamps:** 24 fps constantes (`1/24`); los GOPs de 48 frames = 2 s; el remux debe preservar la cadencia y la alineación audio/vídeo.
 4. **VBV/bitrate:** cada pieza se codifica con presupuesto VBV acotado (CBR o VBR con `maxrate`/`bufsize`); el manifiesto registra el presupuesto por franja y el combinado, y los tests deben validar el flujo final (la suma de VBVs por franja no garantiza automáticamente el VBV del flujo combinado).
+5. **Muxer Rust y `--loop-audio`:** `--mux-engine rust` escribe FLV/RTMP en proceso con audio ADTS opcional. `--loop-audio` es opt-in y solo válido con muxer Rust y audio: al EOF ADTS hace seek al inicio del mismo archivo, valida que la `AudioSpecificConfig` coincida, no reemite `AACPacketType=0`, mantiene `next_audio_frame_idx` y DTS globales monótonos y respeta el límite de duración total del vídeo; por defecto está desactivado y sin él el comportamiento no cambia. Ejemplo de granularidad a 44.1 kHz: 431 tramas × 1024 / 44100 ≈ 10.0078 s (no es una duración obligatoria de todos los assets). La salida FLV local con muxer Rust no aplica pacing; RTMP con muxer Rust aplica pacing por defecto (`--no-pacing` lo desactiva).
 
 ## 8. Presupuesto de recursos (objetivos a validar)
 

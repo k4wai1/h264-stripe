@@ -132,6 +132,25 @@ Procedimiento sobre `fixtures/stress_motion_720p_10s.mp4` (y opcionalmente 1080p
 - Verificación de que el payload CABAC RBSP extraído es idéntico bit a bit antes/después.
 - **Éxito:** `cargo test` verde y casos negativos devuelven error explícito.
 
+### T6 — Texto dinámico `{rand10}` y `--rand-seed` (unitario)
+
+- Verificar que `{rand10}` produce exactamente 10 caracteres del alfabeto `A-Z0-9`; la misma semilla produce la misma secuencia y semillas distintas difieren.
+- Verificar que cada chunk global (incluidos los loops) consume una cadena nueva y que `{rand10}` expande aunque `--dynamic-text` esté desactivado; sin `{rand10}` ni `--dynamic-text` el texto no se altera ni se consume RNG.
+- **Éxito:** `cargo test` verde (`overlay.rs`, `splice.rs`).
+
+### T7 — `--loop-audio` del muxer Rust (unitario)
+
+- Verificar que `--loop-audio` es opt-in, solo se acepta con `--mux-engine rust` y audio, y que sin él el comportamiento al EOF no cambia.
+- Verificar múltiples rebobinados con una sola cabecera de secuencia AAC (sin reemitir `AACPacketType=0`), índice global `next_audio_frame_idx` y DTS monótonos, respeto del límite de duración total de vídeo y rechazo si cambia la `AudioSpecificConfig` al rebobinar.
+- **Éxito:** `cargo test` verde (`flv.rs`, `splice.rs`).
+
+### T8 — Prueba VPS local/yt (`scripts/run_vps_test.sh`)
+
+- Script POSIX sh/BusyBox con modos `local` (FLV local) y `yt` (RTMP; clave solo por variable de entorno, nunca impresa ni guardada; los logs se redactan con `awk` vía `ENVIRON` + `gsub`).
+- Variables: `LOOPS`, `RAND_SEED`, `PIN_CPU`, `SAMPLE_INTERVAL`, `CHUNK_FRAMES` (por defecto 48), `AUDIO_FILE` (por defecto `audio_10s.aac`), `MID_PRESET` (por defecto `veryfast`; valores `medium|faster|veryfast|superfast`); el script fija `--mid-rc-lookahead 10`.
+- Verificar logs (`env.log`, `sampler.log`, `splice.log`, `splice.rc`, `run.log`) y sampler de RSS/PSS del árbol `h264-stripe`. En modo local FLV la telemetría informa `pacing=off`; en modo yt RTMP se usa pacing.
+- **Éxito:** ejecución completa con código de salida real en `splice.rc`/`run.log` y sin secretos en los logs.
+
 ## 3. Benchmarks y comparación justa con FFmpeg puro
 
 ### 3.1 Entorno y metodología

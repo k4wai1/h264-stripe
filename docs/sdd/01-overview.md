@@ -4,13 +4,13 @@
 - **Licencia:** GPL-3.0-or-later (texto en `LICENSE`)
 - **Lenguaje:** Rust, orientado a binario estático `x86_64-unknown-linux-musl`
 - **Presupuesto objetivo:** 1 vCPU, 128 MB RAM, Linux
-- **Fase actual:** Fase 1 — consolidación de fixtures y documentación SDD. **Sin código Rust todavía.**
+- **Fase actual:** implementación Rust operativa (Ruta 1 y Ruta 2 con `x264 --strict-vertical-bounds`; ver `05` y `06`).
 
 ## 1. Propósito y alcance
 
 `h264-stripe` es una herramienta de código abierto para **preparar, editar y empalmar (splice) vídeo H.264 por franjas horizontales** sin recodificar las franjas que no cambian. El caso de uso principal es generar un flujo de vídeo en tiempo real hacia YouTube/RTMP (H.264 + AAC) donde una franja central (`mid`) se recalcula localmente para pintar texto o patrones, mientras las franjas superior (`top`) e inferior (`bot`) permanecen intactas byte a byte en disco.
 
-El objetivo de la Fase 1 es fijar el diseño, los fixtures y los criterios de aceptación antes de escribir Rust. La decisión principal pendiente es validar la **Ruta 1** (sin parchear `x264`) con los tests de costura; si falla, se activará la **Ruta 2** (parche mínimo en `x264`, ver `04-route2-fallback-plan.md`).
+El objetivo de la Fase 1 fue fijar el diseño, los fixtures y los criterios de aceptación antes de escribir Rust. La **Ruta 1** (sin parchear `x264`) y la **Ruta 2** (parche mínimo en `x264` con `--strict-vertical-bounds`, ver `06-route2-implementation.md`) están implementadas.
 
 ### Dentro de alcance
 
@@ -107,6 +107,8 @@ Estado tras la Fase 1 (detalle en `03-tests-and-benchmarks.md`):
 
 ## 7. Estructura del repositorio en Fase 1
 
+El repositorio actual ya incluye `Cargo.toml`, `src/` y `scripts/`; la estructura de módulos vigente está en `05-roadmap-and-cli.md`. El árbol siguiente resume los artefactos de Fase 1:
+
 ```
 .
 ├── LICENSE                  # GPL-3.0-or-later
@@ -128,7 +130,7 @@ Estado tras la Fase 1 (detalle en `03-tests-and-benchmarks.md`):
 └── test_1080p_10s.mp4
 ```
 
-Cuando se implemente Rust se añadirán `Cargo.toml`, `src/` y `tests/` según `05-roadmap-and-cli.md`.
+La estructura de módulos Rust vigente está en `05-roadmap-and-cli.md`.
 
 ## 8. Decisiones y riesgos principales
 

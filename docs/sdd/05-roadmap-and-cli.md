@@ -16,6 +16,8 @@ h264-stripe prepare \
   [--fps 24] [--gop 48] \
   [--audio-bitrate 160k] [--audio-sample-rate 44100] [--audio-channels 2] \
   [--level auto|32|40] [--crf 18 | --bitrate ... --maxrate ... --bufsize ...] \
+  [--preset medium|faster|veryfast|superfast] \
+  [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] \
   [--deblock boundary|off] \
   [--repeat-sps-pps-every-idr true|false] \
   [--overwrite]
@@ -32,39 +34,24 @@ h264-stripe prepare \
 ```
 h264-stripe splice \
   --asset-dir assets/ejemplo-720p \
-  --out out/stream.h264 \
-  [--edit edit.json] \
-  [--region x=0,y=0,w=320,h=48 --text '...' | --overlay-file overlay.json] \
-  [--delay 2s] \
-  [--repeat-sps-pps-every-idr] \
-  [--mux-out out/stream.flv --mux-format flv|mp4|ts] \
-  [--rtmp rtmp://host/app/key] \
-  [--keep-intermediate <dir>]
+  --out out/stream.flv \
+  [--mode noop|text|blink] \
+  [--region x,y,w,h] [--text '...'] [--text-bg opaque|transparent] [--text-outline] \
+  [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--decoder-bin <ruta>] \
+  [--mux-engine ffmpeg|rust] [--mux-format flv|mp4|ts] \
+  [--mux-audio] [--audio <archivo.aac>] \
+  [--mid-preset medium|faster|veryfast|superfast] [--mid-rc-lookahead N] \
+  [--chunk-frames N] [--loop N] [--dynamic-text] [--rand-seed <u64>] \
+  [--loop-audio] [--telemetry] [--no-pacing] \
+  [--no-deblock|--deblock-idc2] [--repeat-sps-pps-every-idr] \
+  [--keep-intermediate]
 ```
 
-- Sin `--edit`: ensambla `top`/`mid`/`bot` tal cual (útil para T2 base A y para streaming estático).
-- Con `--edit`: decodifica/edita `mid` en la `region` indicada, recodifica solo `mid` con los parámetros del manifiesto, reescribe cabeceras y empalma con `top`/`bot` del disco.
-- `--delay 2s`: permite bufferizar el GOP de 48 frames de `mid` (procesamiento en bloques de 2 s). Modo por frame si se omite o `--delay 0`.
-- `--out -`: escribe Annex B por stdout (sin logs en stdout; logs a stderr).
-- `--mux-out` / `--rtmp`: remux sin recodificar con `ffmpeg -c:v copy -c:a copy` al formato indicado; `--rtmp` es un modo de streaming directo.
-- Esquema de `edit.json` (borrador):
-
-```json
-{
-  "regions": [
-    {
-      "x": 0, "y": 0, "w": 320, "h": 48,
-      "type": "text",
-      "text": "Ahora suena: ...",
-      "font": "sans", "font_size": 28,
-      "color": "#FFFFFFFF", "background": "#000000CC",
-      "frames": "all"
-    }
-  ]
-}
-```
-
-`x,y` son relativos a `mid`. Se soportarán al menos `text` y `pattern` (bloque/patrón de alto contraste para tests) y límites `frames`/`gop` opcionales.
+- Sin `--mode` (o `--mode noop`): ensambla `top`/`mid`/`bot` tal cual (útil para T2 base A y para streaming estático).
+- `--mode text|blink`: decodifica/edita `mid` en `--region` (relativa a `mid`), recodifica solo `mid` y empalma con `top`/`bot` del disco. `--mid-preset` admite `medium|faster|veryfast|superfast`; `--mid-rc-lookahead` fija el lookahead del RC.
+- Plantillas de texto: `{chunk}` (1-based global), `{loop}` (1-based), `{time}` (`MM:SS`) y `{rand10}`. `{rand10}` genera exactamente 10 caracteres `A-Z0-9` con un PRNG splitmix64 propio sin dependencias; `--rand-seed <u64>` hace la secuencia reproducible y sin semilla se siembra con reloj+PID. Cada chunk global (incluidos los `--loop`) consume una cadena nueva; `{rand10}` fuerza la expansión por chunk y el modo streaming aunque no se pase `--dynamic-text`. `--chunk-frames` (por defecto 48, múltiplo del GOP) define el chunk global.
+- `--mux-engine rust` escribe FLV/RTMP en proceso; con `--audio <archivo.aac>` o `--mux-audio` agrega audio AAC ADTS. `--loop-audio` es opt-in y solo válido con `--mux-engine rust` y audio: al EOF ADTS hace seek al inicio del mismo archivo, valida que la `AudioSpecificConfig` coincida, no reemite `AACPacketType=0` y continúa con `next_audio_frame_idx` y DTS globales monótonos, respetando el límite de duración total del vídeo; por defecto está desactivado. Ejemplo de granularidad a 44.1 kHz: 431 tramas × 1024 / 44100 ≈ 10.0078 s, no una duración obligatoria de todos los assets.
+- `--out -`: escribe Annex B por stdout (sin logs en stdout; logs a stderr). La salida FLV local con muxer Rust no aplica pacing; RTMP con muxer Rust sí lo aplica salvo `--no-pacing`. `--telemetry` emite métricas por chunk a stderr.
 
 ### 1.3 `h264-stripe inspect`
 
@@ -90,6 +77,8 @@ h264-stripe bench \
 - Ejecuta `prepare` sobre el fixture, mide tiempo/RSS/PSS, ejecuta splice con edición de prueba y compara contra FFmpeg puro con overlay/texto (benchmark justo, ver `03-tests-and-benchmarks.md`).
 - Reporta por caso: fps/speed, CPU%, RSS/PSS pico, tiempo de prepare, tamaño de salida y overhead.
 
+`h264-stripe bench-route2` ejecuta la comparación de la Ruta 2 (`--fixture`, `--confirm-fixture`, `--x264-bin`, `--runs`, `--report`, `--work-dir`; ver `06-route2-implementation.md`).
+
 ### 1.5 Códigos de salida
 
 - `0`: éxito.
@@ -103,22 +92,26 @@ h264-stripe bench \
 ```
 Cargo.toml
 src/
-├── main.rs                 # entrada CLI (clap o parser mínimo)
+├── main.rs                 # entrada CLI (parser mínimo)
 ├── lib.rs                  # API de librería, reexportaciones
-├── error.rs                # errores tipados y códigos de salida
-├── manifest.rs             # serde: Manifest, Stripe, GopEntry, Vbv, validación y checksums
+├── manifest.rs             # Manifest, Stripe, GopEntry, Vbv, validación y checksums
 ├── prepare.rs              # invocación ffmpeg/libx264, codificación de franjas, offsets GOP, SPS/PPS unificado
-├── splice.rs               # lectura de manifiesto, ensamblado por GOP/frame, salida Annex B
-├── overlay.rs              # motor de edición sobre mid YUV420p: region, texto, patrones, buffer 2 s
+├── splice.rs               # lectura de manifiesto, ensamblado por GOP/frame, salida Annex B/streaming
+├── overlay.rs              # motor de edición sobre mid YUV420p, texto/patrones y {rand10}
+├── encoder.rs              # invocación de x264/FFmpeg para preparar y recodificar mid
+├── decoder.rs              # decodificación de mid (FFmpeg o decoder persistente)
+├── flv.rs                  # muxer FLV/RTMP Rust, audio ADTS y --loop-audio
+├── rtmp.rs                 # cliente RTMP y pacing
+├── inspect.rs              # inspección de assets y entradas
+├── sha256.rs               # SHA-256 propio para checksums
+├── font8x16.rs             # glifos bitmap para overlay
 ├── bench.rs                # benchmarks, métricas /proc (VmHWM, Pss), comparación con FFmpeg
-├── audio.rs                # extracción/codificación AAC ADTS y alineación (fase posterior)
+├── bench_route2.rs         # benchmark y validación de la Ruta 2
 └── bitstream/
     ├── mod.rs
     ├── annex_b.rs          # separación/escritura de NALs Annex B
-    ├── nal.rs              # tipos de NAL (slice, IDR, SPS, PPS, SEI, AUD)
     ├── ebsp.rs             # RBSP <-> EBSP con emulation prevention 0x03
     ├── bit.rs              # BitReader/BitWriter MSB-first, alineación
-    ├── exp_golomb.rs       # ue/se y u(n)/f(n)
     ├── sps.rs              # parseo/escritura SPS: geometría, crop, POC, perfiles, VUI/HRD
     ├── pps.rs              # parseo/escritura PPS: CABAC, deblocking, init_qp
     └── slice_header.rs     # parseo/reescritura de slice_header y unión con payload CABAC
@@ -126,28 +119,28 @@ src/
 
 ### 2.1 Dependencias
 
-- Bitstream H.264: **Rust puro**, sin dependencias C pesadas (sin `ffmpeg-sys`, sin `x264-sys` para el rewriter).
-- Serialización: `serde` + `serde_json` (o equivalente ligero) para `manifest.json` y `edit.json`.
-- CLI: `clap` o parser mínimo; hashes: `sha2` si se validan checksums en runtime.
-- Procesos externos: `ffmpeg`/`ffprobe` invocados mediante `std::process::Command` para codificar/decodificar `mid`, audio y remux. No se enlaza `libx264` ni `libav*` en el binario Rust.
+- `Cargo.toml` sin dependencias externas: bitstream H.264, parser CLI, JSON, SHA-256, FLV/RTMP, PRNG splitmix64 y demás lógica están en Rust puro.
+- Procesos externos: `ffmpeg`/`ffprobe` y `x264` se invocan mediante `std::process::Command` para codificar/decodificar `mid`, audio y remux. No se enlaza `libx264` ni `libav*` en el binario Rust.
 - Objetivo de compilación: `x86_64-unknown-linux-musl` estático; sin dependencias que arrastren `glibc` o librerías C pesadas.
 
-### 2.2 API de librería (borrador)
+### 2.2 API de librería
 
 ```rust
-pub fn prepare(opts: &PrepareOptions) -> Result<Manifest, Error>;
-pub fn inspect_asset(dir: &Path) -> Result<AssetInfo, Error>;
-pub fn splice(opts: &SpliceOptions) -> Result<(), Error>;
-pub fn render_overlay_mid(frame: &mut Yuv420pFrame, regions: &[Region], t: f64) -> Result<(), Error>;
+pub fn prepare(opts: &PrepareOptions) -> Result<Manifest>;
+pub fn inspect_asset(dir: &Path, json: bool) -> Result<()>;
+pub fn inspect_input(input: &Path, json: bool) -> Result<()>;
+pub fn splice(opts: &SpliceOptions) -> Result<()>;
 ```
 
 Sin tipos de `heart-radio` ni de YouTube en la API.
 
 ## 3. Roadmap por hitos
 
+El código actual ya cubre los hitos M0–M6 y añade el muxer FLV/RTMP Rust y la prueba VPS (`scripts/run_vps_test.sh`); la tabla conserva el plan original.
+
 | Hito | Contenido | Criterio de salida |
 |---|---|---|
-| **M0 (Fase 1, actual)** | Fixtures consolidados, `scripts/gen_fixtures.sh`, `LICENSE`, `.gitignore`, docs SDD 01–05 | `ffprobe` y decodificación OK; docs revisadas; sin código Rust |
+| **M0 (Fase 1, completado)** | Fixtures consolidados, `scripts/gen_fixtures.sh`, `LICENSE`, `.gitignore`, docs SDD 01–05 | `ffprobe` y decodificación OK; docs revisadas; sin código Rust |
 | **M1** | Núcleo `src/bitstream/`: Annex B, RBSP↔EBSP, Exp-Golomb, SPS/PPS, `slice_header` parse/rewrite, unión CABAC, tests unitarios T5 | `cargo test` verde; round-trip con vectores de emulación y 720p/1080p |
 | **M2** | `manifest.rs` + `prepare.rs`: invocación ffmpeg/libx264, tres franjas, SPS/PPS unificado, offsets por GOP, audio AAC, checksums | `h264-stripe prepare` genera asset válido y `inspect` lo valida |
 | **M3** | `splice.rs`: salida Annex B base (sin edición), repetición SPS/PPS, remux opcional; validación T1 | Salida decodifica sin errores; 240 frames; keyframes 48; T1 OK |
