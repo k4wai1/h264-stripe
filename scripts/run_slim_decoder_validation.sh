@@ -15,7 +15,6 @@
 #   FIXTURES_DIR     (def fixtures)
 #   STRIPE_Y=128 STRIPE_H=64
 #   TASKSET          (opcional, p.ej. "taskset -c 0")
-#   RUNS             (repeticiones de benchmarks; por defecto 3)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -27,7 +26,6 @@ WORK="${WORK_DIR:-$ROOT/benchmarks/work/exp_slim/local}"
 FIXTURES="${FIXTURES_DIR:-$ROOT/fixtures}"
 STRIPE_Y="${STRIPE_Y:-128}"
 STRIPE_H="${STRIPE_H:-64}"
-RUNS="${RUNS:-3}"
 TASKSET="${TASKSET:-}"
 EXPECTED_X264_SHA="5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64"
 
