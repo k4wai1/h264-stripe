@@ -214,8 +214,8 @@ file benchmarks/work/exp_mid/ci-bin/h264-stripe
 ldd benchmarks/work/exp_mid/ci-bin/h264-stripe || true
 ```
 
-- Run `53154804867` (commit CI `93346bf587f75cae098487796b0905e199d3a60a`, conclusión `success`, workflow `exp-build`).
-- Artefacto `h264-stripe-musl` (`h264-stripe`): SHA-256 `f1d986079cf7b9d7ce0b1a76b63026b4781bace6637980acd9ea2f3c9eb95a2a`, tamaño `1024808` bytes, `ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped`. El run correctivo posterior de esta rama se verifica y registra al descargar su artefacto en `benchmarks/work/exp_mid/ci-bin/`.
+- Run `53157356690` (commit CI `d4ed56992f610b22b2deab15e16c8fc7aad65cc0`, conclusión `success`, workflow `exp-build`).
+- Artefacto `h264-stripe-musl` (`h264-stripe`): SHA-256 `ab23c14f08dee09a1317a22dbfb3209a5914235967f6eca3c73a4ca1242ce167`, tamaño `1024808` bytes, `ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped`. Sustituye al artefacto pre-fix `f1d986...` del run `53154804867`.
 
 ## 7. Hashes de referencia
 
