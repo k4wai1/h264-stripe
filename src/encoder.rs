@@ -261,6 +261,17 @@ pub fn proc_rss_kb(pid: u32) -> u64 {
     0
 }
 
+/// Reads Pss (kB) for a process from /proc/<pid>/smaps_rollup if available.
+pub fn proc_pss_kb(pid: u32) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("Pss:") {
+            return v.split_whitespace().next().and_then(|x| x.parse::<u64>().ok());
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct X264RunStats {
     pub peak_rss_kb: u64,

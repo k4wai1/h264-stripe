@@ -4,9 +4,11 @@ use crate::bitstream::slice_header::{parse_slice_header, rewrite_slice, validate
 use crate::bitstream::sps::Sps;
 use crate::decoder::{self, DecoderBackend, PersistentDecoder, VideoFormat, DATA_FLAG_END_OF_CHUNK};
 use crate::encoder::{self, EncoderKind, X264EncodeConfig};
+use crate::flv::{extract_sps_pps_nals, video_dts_ms, FlvMuxer, FlvTagSink, FlvWriter};
 use crate::manifest::{FrameIdx, Manifest};
 use crate::overlay::{paint_blink, paint_text_with, Region, TextBg};
 use crate::prepare::{extract_sps_pps, vcl_frame_spans};
+use crate::rtmp::{connect_tcp, is_rtmp_url, parse_rtmp_url, PacingReport, Pacer};
 use crate::Result;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -17,6 +19,25 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditMode { Noop, Text, Blink }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxEngine { Ffmpeg, Rust }
+
+impl MuxEngine {
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "ffmpeg" => Ok(Self::Ffmpeg),
+            "rust" => Ok(Self::Rust),
+            other => Err(format!("mux-engine inválido '{other}' (ffmpeg|rust)")),
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ffmpeg => "ffmpeg",
+            Self::Rust => "rust",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SpliceOptions {
     pub asset_dir: PathBuf,
@@ -26,6 +47,8 @@ pub struct SpliceOptions {
     pub text: Option<String>,
     pub mux_audio: bool,
     pub mux_format: Option<String>,
+    pub mux_engine: MuxEngine,
+    pub audio_path: Option<PathBuf>,
     pub repeat_sps_pps_every_idr: bool,
     pub deblock_override: Option<u32>,
     pub chunk_frames: u32,
@@ -40,6 +63,7 @@ pub struct SpliceOptions {
     pub mid_preset: Option<String>,
     pub mid_rc_lookahead: Option<u32>,
     pub decoder_bin: Option<PathBuf>,
+    pub pacing: bool,
 }
 
 impl SpliceOptions {
@@ -47,12 +71,14 @@ impl SpliceOptions {
         SpliceOptions {
             asset_dir: asset_dir.into(), out: out.into(), mode: EditMode::Noop,
             region: None, text: None, mux_audio: false, mux_format: None,
+            mux_engine: MuxEngine::Ffmpeg, audio_path: None,
             repeat_sps_pps_every_idr: true, deblock_override: None,
             chunk_frames: 48, keep_intermediate: false,
             encoder: None, x264_bin: None,
             text_bg: TextBg::Opaque, text_outline: false,
             loops: 1, dynamic_text: false, telemetry: false,
             mid_preset: None, mid_rc_lookahead: None, decoder_bin: None,
+            pacing: true,
         }
     }
 }
@@ -526,9 +552,44 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
     Ok((edited, first_sps.unwrap(), first_pps.unwrap()))
 }
 
+fn validate_rust_flv_options(opts: &SpliceOptions) -> Result<()> {
+    if opts.out == "-" {
+        return Err("--mux-engine rust no es compatible con --out -".into());
+    }
+    if is_rtmp_url(&opts.out) {
+        let _url = parse_rtmp_url(&opts.out)?;
+        if let Some(fmt) = opts.mux_format.as_deref() {
+            if fmt != "flv" {
+                return Err(format!("--mux-engine rust con RTMP solo soporta FLV (mux-format '{fmt}' no soportado)"));
+            }
+        }
+    } else if let Some(fmt) = opts.mux_format.as_deref() {
+        if fmt != "flv" {
+            return Err(format!("--mux-engine rust solo soporta FLV (mux-format '{fmt}' no soportado)"));
+        }
+    } else {
+        let ext = Path::new(&opts.out).extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext != "flv" {
+            return Err("--mux-engine rust requiere salida .flv, URL rtmp:// o --mux-format flv".into());
+        }
+    }
+    if let Some(path) = &opts.audio_path {
+        if !path.is_file() {
+            return Err(format!("--audio: no existe {}", path.display()));
+        }
+    } else if opts.mux_audio {
+        let audio = opts.asset_dir.join("audio.aac");
+        if !audio.is_file() {
+            return Err("--mux-audio: falta audio.aac".into());
+        }
+    }
+    Ok(())
+}
+
 fn write_annex_output(out: &str, data: &[u8], opts: &SpliceOptions, m: &Manifest) -> Result<()> {
     if out == "-" {
         if opts.mux_audio { return Err("--mux-audio no es compatible con --out -".into()); }
+        if opts.audio_path.is_some() { return Err("--audio no es compatible con --out -".into()); }
         let mut so = std::io::stdout();
         so.write_all(data).map_err(|e| format!("stdout: {e}"))?;
         return Ok(());
@@ -553,9 +614,16 @@ fn write_annex_output(out: &str, data: &[u8], opts: &SpliceOptions, m: &Manifest
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-y", "-framerate", &m.fps.to_string(), "-f", "h264", "-i",
               tmp.to_str().ok_or("tmp no UTF-8")?]);
-    if opts.mux_audio {
-        let audio = opts.asset_dir.join("audio.aac");
-        if !audio.exists() { let _ = fs::remove_file(&tmp); return Err("--mux-audio: falta audio.aac".into()); }
+    let audio_requested = opts.mux_audio || opts.audio_path.is_some();
+    if audio_requested {
+        let audio = opts.audio_path.clone().unwrap_or_else(|| opts.asset_dir.join("audio.aac"));
+        if !audio.is_file() {
+            let _ = fs::remove_file(&tmp);
+            if opts.mux_audio && opts.audio_path.is_none() {
+                return Err("--mux-audio: falta audio.aac".into());
+            }
+            return Err(format!("--audio: no existe {}", audio.display()));
+        }
         cmd.args(["-i", audio.to_str().ok_or("audio no UTF-8")?]);
         cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy"]);
     } else {
@@ -770,18 +838,65 @@ fn streaming_splice(
     let template = opts.text.clone().unwrap_or_else(|| "h264-stripe".into());
     let mid_path = opts.asset_dir.join(&mid_info.file);
 
-    let mut sink: Box<dyn Write> = if opts.out == "-" {
+    let rust_flv = opts.mux_engine == MuxEngine::Rust;
+    let rust_rtmp = rust_flv && is_rtmp_url(&opts.out);
+    let mut flv_muxer: Option<FlvMuxer<Box<dyn FlvTagSink>>> = None;
+    let mut sink: Option<Box<dyn Write>> = None;
+    if rust_flv {
+        let audio_path = opts.audio_path.clone().or_else(|| {
+            if opts.mux_audio { Some(opts.asset_dir.join("audio.aac")) } else { None }
+        });
+        let audio_reader: Option<Box<dyn Read>> = match audio_path {
+            Some(path) => {
+                let f = fs::File::open(&path).map_err(|e| format!("audio {}: {e}", path.display()))?;
+                Some(Box::new(std::io::BufReader::new(f)))
+            }
+            None => None,
+        };
+        let (sps_nal, pps_nal) = extract_sps_pps_nals(uni_data)?;
+        let out_sink: Box<dyn FlvTagSink> = if rust_rtmp {
+            let url = parse_rtmp_url(&opts.out)?;
+            let client = connect_tcp(&url)?;
+            Box::new(client)
+        } else {
+            let p = Path::new(&opts.out);
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).map_err(|e| format!("creando dir: {e}"))?;
+                }
+            }
+            let file = fs::File::create(p).map_err(|e| format!("creando {}: {e}", p.display()))?;
+            Box::new(FlvWriter::new(Box::new(file) as Box<dyn Write>))
+        };
+        let muxer = FlvMuxer::with_sink(
+            out_sink,
+            unified_sps.clone(),
+            unified_pps.clone(),
+            sps_nal,
+            pps_nal,
+            m.fps,
+            audio_reader,
+        )?;
+        flv_muxer = Some(muxer);
+    } else if opts.out == "-" {
         if opts.mux_audio { return Err("--mux-audio no es compatible con --out -".into()); }
-        Box::new(std::io::stdout())
+        if opts.audio_path.is_some() { return Err("--audio no es compatible con --out -".into()); }
+        sink = Some(Box::new(std::io::stdout()));
     } else {
         if opts.mux_audio { return Err("--mux-audio no es compatible con streaming".into()); }
+        if opts.audio_path.is_some() { return Err("--audio no es compatible con streaming".into()); }
         let p = Path::new(&opts.out);
         if let Some(parent) = p.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| format!("creando dir: {e}"))?;
             }
         }
-        Box::new(fs::File::create(p).map_err(|e| format!("creando {}: {e}", p.display()))?)
+        sink = Some(Box::new(fs::File::create(p).map_err(|e| format!("creando {}: {e}", p.display()))?));
+    }
+    let pacer_opt = if rust_rtmp {
+        Some(Pacer::new(opts.pacing, m.fps, opts.chunk_frames)?)
+    } else {
+        None
     };
 
     let tmp = std::env::temp_dir().join(format!("h264-stripe-stream-{}-{}", std::process::id(),
@@ -920,19 +1035,49 @@ fn streaming_splice(
             let bytes = chunk_out.len();
             let chunk_duration_s = chunk_frames as f64 / m.fps.max(1) as f64;
             let chunk_kbps = bytes as f64 * 8.0 / chunk_duration_s.max(1e-9) / 1000.0;
-            match sink.write_all(&chunk_out).and_then(|_| sink.flush()) {
-                Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::BrokenPipe => { stopped_early = true; break; }
-                Err(e) => return Err(format!("escribiendo salida streaming: {e}")),
+            let mut flv_chunk_bytes = 0u64;
+            let global_frame_start = loop_idx * m.frame_count as u64 + asset_frame_start as u64;
+            let mut pacing_report = PacingReport::default();
+            if let Some(muxer) = flv_muxer.as_mut() {
+                if let Some(pacer) = pacer_opt.as_ref() {
+                    pacing_report = pacer.wait_for_chunk(global_frame_start)?;
+                }
+                let before = muxer.bytes_written();
+                muxer.write_video_chunk(&chunk_out, global_frame_start, chunk_frames)?;
+                flv_chunk_bytes = muxer.bytes_written().saturating_sub(before);
+            } else if let Some(sink_writer) = sink.as_mut() {
+                match sink_writer.write_all(&chunk_out).and_then(|_| sink_writer.flush()) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::BrokenPipe => { stopped_early = true; break; }
+                    Err(e) => return Err(format!("escribiendo salida streaming: {e}")),
+                }
             }
             if opts.telemetry {
-                let rss_rust_mb = crate::encoder::proc_rss_kb(std::process::id()) as f64 / 1024.0;
+                let rss_rust_kb = crate::encoder::proc_rss_kb(std::process::id());
+                let rss_rust_mb = rss_rust_kb as f64 / 1024.0;
                 let rss_x264_mb = x264_rss_kb as f64 / 1024.0;
                 let rss_dec_mb = dec_rss_kb as f64 / 1024.0;
                 eprintln!(
                     "[telemetry] chunk={} encode_ms={:.1} bytes={} chunk_kbps={:.1} rss_rust_mb={:.1} rss_x264_mb={:.1} rss_dec_mb={:.1}",
                     global_chunk_index + 1, encode_ms, bytes, chunk_kbps, rss_rust_mb, rss_x264_mb, rss_dec_mb
                 );
+                if let Some(muxer) = flv_muxer.as_ref() {
+                    let pss_str = match crate::encoder::proc_pss_kb(std::process::id()) {
+                        Some(kb) => format!("{:.1}", kb as f64 / 1024.0),
+                        None => "na".to_string(),
+                    };
+                    let tree_kb = rss_rust_kb.saturating_add(x264_rss_kb).saturating_add(dec_rss_kb);
+                    let output_kind = if rust_rtmp { "rtmp" } else { "flv" };
+                    let pacing_on = if rust_rtmp && opts.pacing { "on" } else { "off" };
+                    let (control_msgs, ping_responses, acks_sent) = muxer.control_stats();
+                    eprintln!(
+                        "[telemetry-mux] chunk={} engine=rust output={} mux_mem=in_process rss_self_mb={:.1} pss_self_mb={} rss_tree_sum_mb={:.1} flv_bytes={} flv_total_bytes={} pacing={} pace_deadline_ms={} pace_slept_ms={} pace_lag_ms={} control_msgs={} ping_responses={} acks_sent={}",
+                        global_chunk_index + 1, output_kind, rss_rust_mb, pss_str, tree_kb as f64 / 1024.0,
+                        flv_chunk_bytes, muxer.bytes_written(), pacing_on,
+                        pacing_report.deadline_ms, pacing_report.slept_ms, pacing_report.lag_ms,
+                        control_msgs, ping_responses, acks_sent
+                    );
+                }
             }
             global_chunk_index += 1;
         }
@@ -972,6 +1117,28 @@ fn streaming_splice(
         }
         pd.close()?;
     }
+    if let Some(muxer) = flv_muxer.as_mut() {
+        let total_frames = loops * m.frame_count as u64;
+        let total_duration_ms = video_dts_ms(total_frames, m.fps)?;
+        if let Some(pacer) = pacer_opt.as_ref() {
+            let pr = pacer.wait_until_total(total_frames)?;
+            if opts.telemetry {
+                eprintln!(
+                    "[telemetry-pace] final target_ms={} slept_ms={} lag_ms={} total_frames={} pacing={}",
+                    pr.deadline_ms, pr.slept_ms, pr.lag_ms, total_frames,
+                    if opts.pacing { "on" } else { "off" }
+                );
+            }
+        }
+        muxer.finish(total_duration_ms)?;
+        if opts.telemetry && rust_rtmp {
+            let (control_msgs, ping_responses, acks_sent) = muxer.control_stats();
+            eprintln!(
+                "[telemetry-control] final control_msgs={} ping_responses={} acks_sent={} bytes_written={}",
+                control_msgs, ping_responses, acks_sent, muxer.bytes_written()
+            );
+        }
+    }
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
@@ -981,6 +1148,9 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
         encoder::validate_mid_preset(p)?;
     }
     let m = Manifest::load_file(&opts.asset_dir.join("manifest.json"))?;
+    if opts.mux_engine == MuxEngine::Rust {
+        validate_rust_flv_options(opts)?;
+    }
     let manifest_encoder = EncoderKind::parse(&m.encoder)?;
     if let Some(requested) = opts.encoder {
         if requested != manifest_encoder {
@@ -1000,7 +1170,7 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
     let decoder_backend = decoder::backend_for_path(&decoder_bin);
     let uni_data = fs::read(opts.asset_dir.join("sps_pps.h264")).map_err(|e| format!("sps_pps.h264: {e}"))?;
     let (unified_sps, unified_pps) = extract_sps_pps(&uni_data)?;
-    if opts.out == "-" || opts.loops > 1 || opts.dynamic_text || opts.telemetry {
+    if opts.mux_engine == MuxEngine::Rust || opts.out == "-" || opts.loops > 1 || opts.dynamic_text || opts.telemetry {
         return streaming_splice(
             opts, &m, &unified_sps, &unified_pps, &uni_data, effective_encoder,
             x264_bin.as_deref(), &decoder_bin, decoder_backend,
@@ -1341,5 +1511,16 @@ mod tests {
         assert_eq!(mid_chunk_byte_range(&frames, 30, 0, 2).unwrap(), (0, 30));
         // Trailing final incluido en el último chunk.
         assert_eq!(mid_chunk_byte_range(&frames, 34, 0, 2).unwrap(), (0, 34));
+    }
+
+    #[test]
+    fn mux_engine_defaults_to_ffmpeg_and_parses_rust() {
+        let opts = SpliceOptions::noop("/tmp/a", "out.flv");
+        assert_eq!(opts.mux_engine, MuxEngine::Ffmpeg);
+        assert_eq!(opts.mux_engine.as_str(), "ffmpeg");
+        assert!(opts.pacing);
+        assert_eq!(MuxEngine::parse("ffmpeg").unwrap(), MuxEngine::Ffmpeg);
+        assert_eq!(MuxEngine::parse("rust").unwrap(), MuxEngine::Rust);
+        assert!(MuxEngine::parse("otro").is_err());
     }
 }
