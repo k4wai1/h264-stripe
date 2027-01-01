@@ -14,6 +14,7 @@ Variables de entorno:
   LOOPS        Número de vueltas del asset de 10 s (entero > 0).
   CHUNK_FRAMES Número de frames por chunk para splice (entero > 0; por defecto 48).
   AUDIO_FILE   Nombre de archivo de audio dentro del bundle (por defecto audio_10s.aac).
+  MID_PRESET   Preset del encoder intermedio: medium|faster|veryfast|superfast (por defecto veryfast).
   RAND_SEED    Semilla opcional u64 para {rand10} (añade --rand-seed).
   PIN_CPU=1    Fija la ejecución a CPU 0 con taskset -c 0 (si existe taskset).
   YT_KEY       Clave de emisión de YouTube (solo modo yt, obligatoria).
@@ -63,6 +64,7 @@ esac
 
 CHUNK_FRAMES=${CHUNK_FRAMES:-48}
 AUDIO_FILE=${AUDIO_FILE:-audio_10s.aac}
+MID_PRESET=${MID_PRESET:-veryfast}
 
 case "$LOOPS" in
     ''|*[!0-9]*) die "LOOPS debe ser un entero positivo" ;;
@@ -76,6 +78,11 @@ esac
 
 case "$AUDIO_FILE" in
     ''|.|..|*/*) die "AUDIO_FILE debe ser un nombre de archivo relativo seguro" ;;
+esac
+
+case "$MID_PRESET" in
+    medium|faster|veryfast|superfast) ;;
+    *) die "MID_PRESET debe ser medium|faster|veryfast|superfast" ;;
 esac
 
 if [ -n "${RAND_SEED:-}" ]; then
@@ -236,7 +243,7 @@ set -- ./h264-stripe splice \
     --encoder x264-patched \
     --x264-bin ./x264-stripe-enc \
     --decoder-bin ./h264-stripe-dec \
-    --mid-preset veryfast \
+    --mid-preset "$MID_PRESET" \
     --mid-rc-lookahead 10 \
     --mode text \
     --region 0,16,480,32 \
