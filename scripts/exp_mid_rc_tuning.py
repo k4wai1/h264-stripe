@@ -23,7 +23,11 @@ ROOT = Path(__file__).resolve().parent.parent
 MID_PRESETS = ("medium", "faster", "veryfast", "superfast")
 X264_EXPECTED_SHA256 = "5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64"
 X264_COMMIT = "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee"
-DEFAULT_REGION_TEXT = "Ahora suena: h264-stripe"
+DEFAULT_REGION = "0,16,480,32"
+DEFAULT_TEXT = "EN VIVO · #{chunk} · {time}"
+DEFAULT_ASSET_720 = ROOT / "benchmarks" / "work" / "yt_lite" / "asset"
+DEFAULT_FIXTURE_1080 = ROOT / "fixtures" / "stress_motion_1080p_10s.mp4"
+PREPARE_BITRATE_KBPS = 980
 ZONE_NAMES = (
     "top_guard_Y", "top_strict_Y", "top_guard_C", "top_strict_C",
     "bot_guard_Y", "bot_strict_Y", "bot_guard_C", "bot_strict_C",
@@ -99,19 +103,23 @@ def load_manifest(asset_dir):
     return m, mid
 
 
-def prepare_asset(bin_path, x264_bin, fixture, asset_dir):
+def prepare_asset(prepare_bin, x264_bin, fixture, asset_dir):
     fixture = Path(fixture)
     asset_dir = Path(asset_dir)
+    if not Path(prepare_bin).is_file():
+        raise ExperimentError(f"binario de prepare no existe: {prepare_bin}")
     if (asset_dir / "manifest.json").is_file():
         return load_manifest(asset_dir)[0]
     if not fixture.is_file():
         raise ExperimentError(f"fixture no existe: {fixture}")
     asset_dir.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        str(bin_path), "prepare",
+        str(prepare_bin), "prepare",
         "--input", str(fixture),
         "--asset-dir", str(asset_dir),
         "--stripe-y", "128", "--stripe-h", "64",
+        "--fps", "24", "--gop", "48",
+        "--bitrate", str(PREPARE_BITRATE_KBPS),
         "--encoder", "x264-patched", "--x264-bin", str(x264_bin),
         "--deblock", "boundary", "--overwrite",
     ]
@@ -122,25 +130,123 @@ def prepare_asset(bin_path, x264_bin, fixture, asset_dir):
 
 
 def resolve_asset(args, which, work_dir, bin_path, x264_bin):
-    explicit = getattr(args, "asset_dir", None) if which == "720" else getattr(args, "asset_dir_1080", None)
+    prepare_bin = Path(getattr(args, "prepare_bin", None)).resolve() if getattr(args, "prepare_bin", None) else bin_path
     if which == "720":
-        default_dir = work_dir / "assets" / "stress_motion_720p_idc2"
-        fixture = Path(getattr(args, "fixture", None) or (ROOT / "fixtures" / "stress_motion_720p_10s.mp4"))
-    else:
-        default_dir = work_dir / "assets" / "stress_motion_1080p_idc2"
-        fixture = Path(getattr(args, "fixture_1080", None) or (ROOT / "fixtures" / "stress_motion_1080p_10s.mp4"))
-    asset_dir = (Path(explicit) if explicit else default_dir).resolve()
-    if (asset_dir / "manifest.json").is_file():
-        return asset_dir, load_manifest(asset_dir)[0]
-    if explicit:
-        raise ExperimentError(f"asset explícito sin manifest: {asset_dir}")
-    prepare_asset(bin_path, x264_bin, fixture.resolve(), asset_dir)
-    return asset_dir, load_manifest(asset_dir)[0]
+        explicit_asset = getattr(args, "asset_dir", None)
+        explicit_fixture = getattr(args, "fixture", None)
+        if explicit_asset:
+            asset_dir = Path(explicit_asset).resolve()
+            if not (asset_dir / "manifest.json").is_file():
+                raise ExperimentError(f"asset explícito sin manifest: {asset_dir}")
+            m, _ = load_manifest(asset_dir)
+            info = {
+                "source": "explicit_asset_dir",
+                "asset_dir": str(asset_dir),
+                "asset_realpath": str(asset_dir),
+                "bitrate_kbps": m.get("bitrate_kbps"),
+                "deblock_idc": m.get("deblock_idc"),
+            }
+            return asset_dir, m, info
+        if explicit_fixture:
+            fixture = Path(explicit_fixture).resolve()
+            asset_dir = (work_dir / "assets" / f"{fixture.stem}_idc2_{PREPARE_BITRATE_KBPS}").resolve()
+            prepared = not (asset_dir / "manifest.json").is_file()
+            if prepared:
+                prepare_asset(prepare_bin, x264_bin, fixture, asset_dir)
+            m, _ = load_manifest(asset_dir)
+            info = {
+                "source": "explicit_fixture_prepared" if prepared else "explicit_fixture_reused",
+                "fixture": str(fixture),
+                "asset_dir": str(asset_dir),
+                "asset_realpath": str(asset_dir),
+                "bitrate_kbps": m.get("bitrate_kbps"),
+                "deblock_idc": m.get("deblock_idc"),
+                "prepare_bin": str(prepare_bin),
+                "prepare_bin_sha256": sha256_file(prepare_bin) if prepared else None,
+            }
+            return asset_dir, m, info
+        asset_dir = DEFAULT_ASSET_720
+        if not (asset_dir / "manifest.json").is_file():
+            raise ExperimentError(f"falta asset 720p por defecto (solo lectura): {asset_dir}")
+        m, _ = load_manifest(asset_dir)
+        if m.get("bitrate_kbps") != PREPARE_BITRATE_KBPS or m.get("deblock_idc") != 2:
+            raise ExperimentError(
+                f"asset 720p por defecto inesperado: bitrate_kbps={m.get('bitrate_kbps')} "
+                f"deblock_idc={m.get('deblock_idc')} (se esperaba {PREPARE_BITRATE_KBPS} y 2)"
+            )
+        info = {
+            "source": "default_read_only_yt_lite",
+            "asset_dir": str(asset_dir),
+            "asset_realpath": str(asset_dir.resolve()),
+            "bitrate_kbps": m.get("bitrate_kbps"),
+            "deblock_idc": m.get("deblock_idc"),
+        }
+        return asset_dir, m, info
+
+    explicit_asset = getattr(args, "asset_dir_1080", None)
+    explicit_fixture = getattr(args, "fixture_1080", None)
+    if explicit_asset:
+        asset_dir = Path(explicit_asset).resolve()
+        if not (asset_dir / "manifest.json").is_file():
+            raise ExperimentError(f"asset 1080p explícito sin manifest: {asset_dir}")
+        m, _ = load_manifest(asset_dir)
+        info = {
+            "source": "explicit_asset_dir_1080",
+            "asset_dir": str(asset_dir),
+            "asset_realpath": str(asset_dir),
+            "bitrate_kbps": m.get("bitrate_kbps"),
+            "deblock_idc": m.get("deblock_idc"),
+        }
+        return asset_dir, m, info
+    fixture = Path(explicit_fixture).resolve() if explicit_fixture else DEFAULT_FIXTURE_1080.resolve()
+    asset_dir = (work_dir / "assets" / f"{fixture.stem}_idc2_{PREPARE_BITRATE_KBPS}").resolve()
+    prepared = not (asset_dir / "manifest.json").is_file()
+    if prepared:
+        prepare_asset(prepare_bin, x264_bin, fixture, asset_dir)
+    m, _ = load_manifest(asset_dir)
+    info = {
+        "source": "prepared_1080" if prepared else "reused_1080",
+        "fixture": str(fixture),
+        "asset_dir": str(asset_dir),
+        "asset_realpath": str(asset_dir),
+        "bitrate_kbps": m.get("bitrate_kbps"),
+        "deblock_idc": m.get("deblock_idc"),
+        "prepare_bin": str(prepare_bin),
+        "prepare_bin_sha256": sha256_file(prepare_bin) if prepared else None,
+    }
+    return asset_dir, m, info
+
+
+def noop_meta_path(noop_path):
+    p = Path(noop_path)
+    return p.with_name(p.name + ".meta.json")
 
 
 def make_noop(bin_path, asset_dir, noop_path):
-    noop_path = Path(noop_path)
+    noop_path = Path(noop_path).resolve()
+    meta_path = noop_meta_path(noop_path)
+    bin_sha = sha256_file(bin_path)
+    manifest_sha = sha256_file(Path(asset_dir) / "manifest.json")
     if noop_path.is_file():
+        if not meta_path.is_file():
+            raise ExperimentError(
+                f"noop existente sin metadatos de procedencia: {noop_path} "
+                f"(use un --out-dir nuevo o --noop explícito)"
+            )
+        try:
+            meta = json.loads(meta_path.read_text())
+        except Exception as e:  # noqa: BLE001
+            raise ExperimentError(f"metadatos de noop inválidos: {meta_path}: {e}") from e
+        if meta.get("binary_sha256") != bin_sha:
+            raise ExperimentError(
+                f"noop {noop_path} fue generado por otro binario "
+                f"({meta.get('binary_sha256')} != {bin_sha}); use un --out-dir nuevo o --noop explícito"
+            )
+        if meta.get("asset_manifest_sha256") != manifest_sha:
+            raise ExperimentError(
+                f"noop {noop_path} fue generado con otro manifiesto de asset; "
+                f"use un --out-dir nuevo o --noop explícito"
+            )
         return
     noop_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [str(bin_path), "splice", "--asset-dir", str(asset_dir),
@@ -150,6 +256,55 @@ def make_noop(bin_path, asset_dir, noop_path):
         raise ExperimentError(f"splice noop falló ({p.returncode}): {p.stderr.strip()}")
     if not noop_path.is_file():
         raise ExperimentError(f"noop no generado: {noop_path}")
+    meta = {
+        "binary_path": str(bin_path),
+        "binary_sha256": bin_sha,
+        "asset_dir": str(asset_dir),
+        "asset_manifest_sha256": manifest_sha,
+        "noop_sha256": sha256_file(noop_path),
+    }
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False))
+
+
+def verify_noop_generated(bin_path, asset_dir, noop_path):
+    noop_path = Path(noop_path).resolve()
+    meta_path = noop_meta_path(noop_path)
+    if not meta_path.is_file():
+        raise ExperimentError(
+            f"noop sin metadatos de procedencia: {noop_path} "
+            f"(use un --out-dir nuevo o --noop explícito)"
+        )
+    meta = json.loads(meta_path.read_text())
+    bin_sha = sha256_file(bin_path)
+    manifest_sha = sha256_file(Path(asset_dir) / "manifest.json")
+    if meta.get("binary_sha256") != bin_sha:
+        raise ExperimentError(
+            f"noop {noop_path} generado por otro binario "
+            f"({meta.get('binary_sha256')} != {bin_sha})"
+        )
+    if meta.get("asset_manifest_sha256") != manifest_sha:
+        raise ExperimentError(f"noop {noop_path} generado con otro manifiesto de asset")
+    return meta
+
+
+def describe_noop(bin_path, noop_path, explicit):
+    noop_path = Path(noop_path).resolve()
+    meta_path = noop_meta_path(noop_path)
+    meta = None
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text())
+        except Exception:  # noqa: BLE001
+            meta = None
+    bin_sha = sha256_file(bin_path)
+    return {
+        "path": str(noop_path),
+        "sha256": sha256_file(noop_path),
+        "source": "explicit" if explicit else "generated",
+        "generated_with_current_binary": bool(meta and meta.get("binary_sha256") == bin_sha),
+        "binary_sha256_recorded": meta.get("binary_sha256") if meta else None,
+        "meta_path": str(meta_path) if meta_path.is_file() else None,
+    }
 
 
 def decode_check(path):
@@ -158,31 +313,32 @@ def decode_check(path):
     return p.returncode == 0 and err == "", err
 
 
-def mid_region(m, mid_info):
-    w = int(m["logical_w"])
+def validate_fixed_region(mid_info):
     mid_h = int(mid_info["visible_h"])
-    rw = min(w, 480)
-    rh = min(mid_h, 32)
-    if rw < 2 or rh < 2:
-        raise ExperimentError(f"región mid inválida: w={w} mid_h={mid_h}")
-    cx = (w - rw) // 2
-    cy = (mid_h - rh) // 2
-    return f"{cx},{cy},{rw},{rh}"
+    if 16 + 32 > mid_h:
+        raise ExperimentError(f"región fija {DEFAULT_REGION} no cabe en mid de alto {mid_h}")
+    return DEFAULT_REGION
 
 
-def splice_stream_cmd(bin_path, x264_bin, asset_dir, preset, lookahead, loops, region, text, telemetry):
+def splice_stream_cmd(bin_path, x264_bin, asset_dir, preset, lookahead, loops, text, telemetry,
+                      dynamic_text=True):
+    # Modo aprobado de la base: texto transparente + plantilla dinámica + deblock-idc2.
     cmd = [
         str(bin_path), "splice",
         "--asset-dir", str(asset_dir),
         "--out", "-",
         "--mode", "text",
-        "--region", region,
+        "--region", DEFAULT_REGION,
         "--text", text,
+        "--text-bg", "transparent",
         "--x264-bin", str(x264_bin),
+        "--deblock-idc2",
         "--mid-preset", preset,
         "--mid-rc-lookahead", str(lookahead),
         "--loop", str(loops),
     ]
+    if dynamic_text:
+        cmd.append("--dynamic-text")
     if telemetry:
         cmd.append("--telemetry")
     return cmd
@@ -556,13 +712,15 @@ def compute_zones(noop_path, text_path, w, h, stripe_y, stripe_h, frames, out_di
     }
 
 
-def extract_seams(path, out_prefix, w, frames):
+def extract_seams(path, out_prefix, w, frames, stripe_y, stripe_h):
     out_prefix = Path(out_prefix)
     top_raw = Path(str(out_prefix) + "_top.raw")
     bot_raw = Path(str(out_prefix) + "_bot.raw")
+    top_row = stripe_y - 1
+    bot_row = stripe_y + stripe_h - 1
     graph = (
         f"[0:v]trim=end_frame={frames},setpts=PTS-STARTPTS,extractplanes=y,split=2[a][b];"
-        f"[a]crop={w}:2:0:127[top];[b]crop={w}:2:0:191[bot]"
+        f"[a]crop={w}:2:0:{top_row}[top];[b]crop={w}:2:0:{bot_row}[bot]"
     )
     cmd = [
         "ffmpeg", "-hide_banner", "-v", "error", "-y", "-i", str(path),
@@ -627,11 +785,11 @@ def seam_pair_metrics(noop_raw, cand_raw, w, frames):
     }
 
 
-def compute_seams(noop_path, cand_path, w, frames, out_dir):
+def compute_seams(noop_path, cand_path, w, frames, out_dir, stripe_y, stripe_h):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    n_top, n_bot = extract_seams(noop_path, out_dir / "seam_noop", w, frames)
-    c_top, c_bot = extract_seams(cand_path, out_dir / "seam_cand", w, frames)
+    n_top, n_bot = extract_seams(noop_path, out_dir / "seam_noop", w, frames, stripe_y, stripe_h)
+    c_top, c_bot = extract_seams(cand_path, out_dir / "seam_cand", w, frames, stripe_y, stripe_h)
     return {
         "top_127_128": seam_pair_metrics(n_top, c_top, w, frames),
         "bot_191_192": seam_pair_metrics(n_bot, c_bot, w, frames),
@@ -694,14 +852,17 @@ def generate_crops(asset_dir, noop_path, notx_path, text_path, out_dir, m, mid_i
     return entries
 
 
-def measure_case(bin_path, x264_bin, x264_sha, asset_dir, noop_path, out_dir,
-                 preset, lookahead, reps, loops, validate_frames):
-    asset_dir = Path(asset_dir).resolve()
+def measure_case(bin_path, x264_bin, x264_sha, asset_dir, asset_info, noop_path, noop_explicit,
+                 out_dir, preset, lookahead, reps, loops, validate_frames):
+    asset_dir = Path(asset_dir)
+    asset_realpath = asset_dir.resolve()
     out_dir = Path(out_dir).resolve()
     bin_path = Path(bin_path).resolve()
     x264_bin = Path(x264_bin).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    bin_sha = sha256_file(bin_path)
     m, mid_info = load_manifest(asset_dir)
+    manifest_sha = sha256_file(asset_dir / "manifest.json")
     w = int(m["logical_w"])
     h = int(m["logical_h"])
     stripe_y = int(m["stripe_y"])
@@ -709,21 +870,37 @@ def measure_case(bin_path, x264_bin, x264_sha, asset_dir, noop_path, out_dir,
     mid_h = int(mid_info["visible_h"])
     frame_count = int(m["frame_count"])
     gop = int(m["gop"])
+    if w < 480:
+        raise ExperimentError(f"ancho lógico {w} < 480 no admite la región fija {DEFAULT_REGION}")
+    region = validate_fixed_region(mid_info)
     if frame_count % gop != 0:
         raise ExperimentError(f"frame_count {frame_count} no es múltiplo de GOP {gop}")
     if frame_count % 48 != 0:
         raise ExperimentError(f"frame_count {frame_count} no es múltiplo de chunk_frames=48")
     total_frames = frame_count * loops
-    region = mid_region(m, mid_info)
     noop_path = Path(noop_path).resolve() if noop_path else out_dir / "noop.h264"
     if not noop_path.is_file():
+        if noop_explicit:
+            raise ExperimentError(f"noop explícito no existe: {noop_path}")
         make_noop(bin_path, asset_dir, noop_path)
+    elif not noop_explicit:
+        verify_noop_generated(bin_path, asset_dir, noop_path)
+    noop_info = describe_noop(bin_path, noop_path, noop_explicit)
+    if asset_info is None:
+        asset_info = {
+            "source": "explicit_asset_dir",
+            "asset_dir": str(asset_dir),
+            "asset_realpath": str(asset_realpath),
+            "bitrate_kbps": m.get("bitrate_kbps"),
+            "deblock_idc": m.get("deblock_idc"),
+        }
 
     reps_data = []
-    perf_out = out_dir / "perf_notx.h264"
+    perf_out = out_dir / "perf_live.h264"
     for r in range(reps):
         stderr_log = out_dir / f"perf_rep{r}.stderr.log"
-        cmd = splice_stream_cmd(bin_path, x264_bin, asset_dir, preset, lookahead, loops, region, "", True)
+        cmd = splice_stream_cmd(bin_path, x264_bin, asset_dir, preset, lookahead, loops,
+                                DEFAULT_TEXT, True, dynamic_text=True)
         mon = run_monitored(cmd, perf_out, stderr_log)
         if mon["returncode"] != 0:
             raise ExperimentError(
@@ -748,11 +925,12 @@ def measure_case(bin_path, x264_bin, x264_sha, asset_dir, noop_path, out_dir,
         })
     summary = summarize_reps(reps_data, total_frames)
 
-    # Validación funcional con edición de texto real (10 s / 240 frames).
+    # Validación de aislamiento con el modo aprobado real (transparent+dynamic, 10 s / 240 frames).
     validate_out = out_dir / "validate_text.h264"
     validate_log = out_dir / "validate_text.stderr.log"
     validate_cmd = splice_stream_cmd(
-        bin_path, x264_bin, asset_dir, preset, lookahead, 1, region, DEFAULT_REGION_TEXT, False
+        bin_path, x264_bin, asset_dir, preset, lookahead, 1,
+        DEFAULT_TEXT, False, dynamic_text=True,
     )
     rc = run_to_file(validate_cmd, validate_out, validate_log)
     if rc != 0:
@@ -760,22 +938,38 @@ def measure_case(bin_path, x264_bin, x264_sha, asset_dir, noop_path, out_dir,
             f"splice validación falló (preset={preset} la={lookahead}, rc={rc}): {tail_text(validate_log)}"
         )
 
+    # Pasada explícita sin texto para calidad: mismos flags estructurales y de deblock,
+    # pero sin pintar texto ni --dynamic-text (no se usa dynamic-text con texto vacío).
+    notx_out = out_dir / "quality_notx.h264"
+    notx_log = out_dir / "quality_notx.stderr.log"
+    notx_cmd = splice_stream_cmd(
+        bin_path, x264_bin, asset_dir, preset, lookahead, 1,
+        "", False, dynamic_text=False,
+    )
+    rc = run_to_file(notx_cmd, notx_out, notx_log)
+    if rc != 0:
+        raise ExperimentError(
+            f"splice notx falló (preset={preset} la={lookahead}, rc={rc}): {tail_text(notx_log)}"
+        )
+
     decode = {}
-    for label, path in (("noop", noop_path), ("notx", perf_out), ("text", validate_out)):
+    for label, path in (("noop", noop_path), ("notx", notx_out),
+                        ("text", validate_out), ("perf", perf_out)):
         ok, err = decode_check(path)
         decode[label] = {"ok": ok, "stderr": err}
     decode_ok = all(v["ok"] for v in decode.values())
 
     zones = compute_zones(noop_path, validate_out, w, h, stripe_y, stripe_h,
                           min(validate_frames, frame_count), out_dir)
-    quality = compute_quality(perf_out, asset_dir / mid_info["file"], w, mid_h, stripe_y,
+    quality = compute_quality(notx_out, asset_dir / mid_info["file"], w, mid_h, stripe_y,
                               min(validate_frames, frame_count))
-    seams = compute_seams(noop_path, perf_out, w, min(validate_frames, frame_count), out_dir)
+    seams = compute_seams(noop_path, validate_out, w, min(validate_frames, frame_count),
+                          out_dir, stripe_y, stripe_h)
     crop_frames = [f for f in (0, 47, 120) if f < frame_count]
-    crops = generate_crops(asset_dir, noop_path, perf_out, validate_out, out_dir, m, mid_info, crop_frames)
+    crops = generate_crops(asset_dir, noop_path, notx_out, validate_out, out_dir, m, mid_info, crop_frames)
 
     result = {
-        "schema": 1,
+        "schema": 2,
         "status": "OK",
         "case": {
             "preset": preset,
@@ -785,7 +979,12 @@ def measure_case(bin_path, x264_bin, x264_sha, asset_dir, noop_path, out_dir,
             "total_frames": total_frames,
             "validate_frames": min(validate_frames, frame_count),
             "asset_dir": str(asset_dir),
+            "asset_realpath": str(asset_realpath),
+            "asset_source": asset_info.get("source"),
+            "asset_info": asset_info,
+            "asset_manifest_sha256": manifest_sha,
             "manifest_preset": m.get("preset"),
+            "manifest_bitrate_kbps": m.get("bitrate_kbps"),
             "deblock_idc": m.get("deblock_idc"),
             "logical_w": w,
             "logical_h": h,
@@ -795,11 +994,20 @@ def measure_case(bin_path, x264_bin, x264_sha, asset_dir, noop_path, out_dir,
             "gop": gop,
             "frame_count": frame_count,
             "region": region,
+            "text_template": DEFAULT_TEXT,
+            "text_bg": "transparent",
+            "dynamic_text": True,
+            "deblock_override": 2,
+            "quality_notx_note": "mode=text --text '' --text-bg transparent --deblock-idc2 sin --dynamic-text; mismos flags x264 estructurales; no pinta texto",
         },
+        "binary": str(bin_path),
+        "binary_sha256": bin_sha,
+        "noop": noop_info,
+        "noop_sha256": noop_info["sha256"],
+        "x264_bin": str(x264_bin),
         "x264_sha256": x264_sha,
         "x264_expected_sha256": X264_EXPECTED_SHA256,
         "x264_commit": X264_COMMIT,
-        "binary": str(bin_path),
         "perf": {
             "summary": summary,
             "reps": reps_data,
@@ -864,6 +1072,9 @@ def summary_row(metrics):
         "zones_zero_exact": zones["all_zero_exact"],
         "zones_checked": f"{sum(1 for z in zones['zones'].values() if z['zero_exact'])}/{len(ZONE_NAMES)}",
         "zones_frames": zones["frames_expected"],
+        "binary_sha256": metrics.get("binary_sha256", ""),
+        "noop_sha256": metrics.get("noop_sha256", ""),
+        "asset_source": c.get("asset_source", ""),
         "metrics_path": metrics.get("metrics_path", ""),
     }
 
@@ -922,10 +1133,13 @@ def write_summaries(out_dir, title, rows, sections):
     md.append("## Notas de métricas")
     md.append("")
     md.append("- `encode_ms` y `chunk_kbps` proceden de `--telemetry` por chunk (48 frames); mediana/p95/máx sobre todos los chunks de todas las repeticiones.")
+    md.append("- Salida de rendimiento y validación: modo aprobado real `--mode text --region 0,16,480,32 --text 'EN VIVO · #{chunk} · {time}' --text-bg transparent --dynamic-text --deblock-idc2`.")
+    md.append("- Salida `notx` de calidad: pasada explícita `--mode text --text '' --text-bg transparent --deblock-idc2` sin `--dynamic-text`, con los mismos flags x264 estructurales (preset/lookahead/bitrate/deblock); no pinta texto.")
     md.append("- RSS/PSS de x264 y del árbol se muestrean simultáneamente cada 5 ms desde `/proc`; el JSON conserva el snapshot del pico de árbol y del pico de x264.")
-    md.append("- PSNR/SSIM `mid sin texto` compara el crop mid de la salida sin texto frente a `mid.h264` original (primeros 240 frames).")
-    md.append("- `seam top/bot Δ` es |(Y[y+1]-Y[y]) candidato - (Y[y+1]-Y[y]) noop| en y=127/128 y y=191/192.")
-    md.append("- Las 8 zonas Y/C se comparan contra `noop` con el filtro PSNR de ffmpeg; `mse=0` en todos los frames equivale a `max_abs=0` exacto.")
+    md.append("- PSNR/SSIM `mid sin texto` compara el crop mid de la salida `notx` frente a `mid.h264` original (primeros 240 frames).")
+    md.append("- `seam top/bot Δ` es |(Y[y+1]-Y[y]) salida de aislamiento - (Y[y+1]-Y[y]) noop| en y=127/128 y y=191/192.")
+    md.append("- Las 8 zonas Y/C se comparan contra `noop` con el filtro PSNR de ffmpeg; son equivalentes a `validate_iso.py` (guard/strict Y/C arriba/abajo, 240 frames) y `mse=0` equivale a `max_abs=0` exacto.")
+    md.append("- `metrics.json` registra SHA-256 del binario h264-stripe, del noop (y su procedencia/binario generador), del manifiesto del asset y de x264.")
     md.append("- Crops comparativos y `metrics.json` de cada caso quedan en el directorio de salida indicado.")
     md_path = out_dir / "summary.md"
     md_path.write_text("\n".join(md) + "\n")
@@ -941,9 +1155,10 @@ def cmd_measure(args):
     if not bin_path.is_file():
         raise ExperimentError(f"binario h264-stripe no existe: {bin_path}")
     x264_sha = verify_x264(x264_bin, args.allow_x264_sha_mismatch)
+    noop_explicit = args.noop is not None
     metrics = measure_case(
-        bin_path, x264_bin, x264_sha, Path(args.asset_dir).resolve(),
-        Path(args.noop).resolve() if args.noop else None,
+        bin_path, x264_bin, x264_sha, Path(args.asset_dir).resolve(), None,
+        Path(args.noop).resolve() if args.noop else None, noop_explicit,
         Path(args.out_dir).resolve(), args.preset, args.lookahead, args.reps, args.loops, args.validate_frames,
     )
     print(json.dumps(summary_row(metrics), ensure_ascii=False))
@@ -956,12 +1171,15 @@ def cmd_screen(args):
     x264_bin = Path(args.x264_bin or os.environ.get("X264_BIN") or (ROOT / "bin" / "x264-stripe-enc")).resolve()
     if not bin_path.is_file():
         raise ExperimentError(f"binario h264-stripe no existe: {bin_path}")
+    bin_sha = sha256_file(bin_path)
     x264_sha = verify_x264(x264_bin, args.allow_x264_sha_mismatch)
-    asset_dir, m = resolve_asset(args, "720", work_dir, bin_path, x264_bin)
+    asset_dir, m, asset_info = resolve_asset(args, "720", work_dir, bin_path, x264_bin)
     out_dir = (Path(args.out_dir) if args.out_dir else work_dir / "screen" / time.strftime("run-%Y%m%d-%H%M%S")).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
-    noop_path = out_dir / "noop.h264"
-    make_noop(bin_path, asset_dir, noop_path)
+    noop_explicit = args.noop is not None
+    noop_path = Path(args.noop).resolve() if args.noop else out_dir / "noop.h264"
+    if not noop_explicit:
+        make_noop(bin_path, asset_dir, noop_path)
     matrix = [
         ("medium", 40), ("medium", 20), ("medium", 10), ("medium", 5), ("medium", 0),
         ("faster", 10), ("faster", 0),
@@ -975,8 +1193,8 @@ def cmd_screen(args):
         print(f"[screen] {preset} la={la} reps={args.reps} ...", flush=True)
         try:
             metrics = measure_case(
-                bin_path, x264_bin, x264_sha, asset_dir, noop_path, case_dir,
-                preset, la, args.reps, 1, args.validate_frames,
+                bin_path, x264_bin, x264_sha, asset_dir, asset_info, noop_path, noop_explicit,
+                case_dir, preset, la, args.reps, 1, args.validate_frames,
             )
             metrics["metrics_path"] = str(case_dir / "metrics.json")
             (case_dir / "metrics.json").write_text(json.dumps(metrics, indent=2, ensure_ascii=False))
@@ -986,17 +1204,19 @@ def cmd_screen(args):
             if status == "ERROR":
                 had_error = True
             err_metrics = {
-                "schema": 1, "status": status, "preset": preset, "lookahead": la,
+                "schema": 2, "status": status, "preset": preset, "lookahead": la,
                 "error": str(e), "metrics_path": str(case_dir / "metrics.json"),
             }
             case_dir.mkdir(parents=True, exist_ok=True)
             (case_dir / "metrics.json").write_text(json.dumps(err_metrics, indent=2, ensure_ascii=False))
             rows.append(summary_row(err_metrics))
             print(f"[screen] {preset} la={la}: {status}: {e}", file=sys.stderr, flush=True)
+    noop_sha = sha256_file(noop_path) if noop_path.is_file() else "N/A"
     md_path, json_path = write_summaries(
         out_dir, "Cribado corto RC/preset mid (720p, 240 frames)",
         rows,
-        [("Matriz ejecutada", rows, f"Asset: `{asset_dir}`; repeticiones: {args.reps}; binario: `{bin_path}`; x264 sha256: `{x264_sha}`.")],
+        [("Matriz ejecutada", rows,
+          f"Asset: `{asset_dir}` (source={asset_info.get('source')}, bitrate_kbps={asset_info.get('bitrate_kbps')}, deblock_idc={asset_info.get('deblock_idc')}); repeticiones: {args.reps}; binario: `{bin_path}` sha256 `{bin_sha}`; noop: `{noop_path}` sha256 `{noop_sha}`; x264 sha256: `{x264_sha}`.")],
     )
     print(f"[screen] resumen: {md_path}")
     print(f"[screen] resumen json: {json_path}")
@@ -1024,6 +1244,7 @@ def cmd_final(args):
     x264_bin = Path(args.x264_bin or os.environ.get("X264_BIN") or (ROOT / "bin" / "x264-stripe-enc")).resolve()
     if not bin_path.is_file():
         raise ExperimentError(f"binario h264-stripe no existe: {bin_path}")
+    bin_sha = sha256_file(bin_path)
     x264_sha = verify_x264(x264_bin, args.allow_x264_sha_mismatch)
     baseline = parse_spec(args.baseline)
     finalists = [parse_spec(s) for s in args.finalist]
@@ -1032,9 +1253,11 @@ def cmd_final(args):
     out_dir = (Path(args.out_dir) if args.out_dir else work_dir / "final" / time.strftime("run-%Y%m%d-%H%M%S")).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    asset720, m720 = resolve_asset(args, "720", work_dir, bin_path, x264_bin)
-    noop720 = out_dir / "noop_720.h264"
-    make_noop(bin_path, asset720, noop720)
+    asset720, m720, info720 = resolve_asset(args, "720", work_dir, bin_path, x264_bin)
+    noop720_explicit = args.noop is not None
+    noop720 = Path(args.noop).resolve() if args.noop else out_dir / "noop_720.h264"
+    if not noop720_explicit:
+        make_noop(bin_path, asset720, noop720)
     rows_120 = []
     had_error = False
     specs_120 = [("baseline", baseline), ("finalist1", finalists[0]), ("finalist2", finalists[1])]
@@ -1043,8 +1266,8 @@ def cmd_final(args):
         print(f"[final-120s] {label} {preset} la={la} reps={args.reps} ...", flush=True)
         try:
             metrics = measure_case(
-                bin_path, x264_bin, x264_sha, asset720, noop720, case_dir,
-                preset, la, args.reps, args.loops_120, 240,
+                bin_path, x264_bin, x264_sha, asset720, info720, noop720, noop720_explicit,
+                case_dir, preset, la, args.reps, args.loops_120, 240,
             )
             metrics["metrics_path"] = str(case_dir / "metrics.json")
             metrics["role"] = label
@@ -1055,7 +1278,7 @@ def cmd_final(args):
         except Exception as e:  # noqa: BLE001
             had_error = True
             err_metrics = {
-                "schema": 1, "status": "ERROR", "preset": preset, "lookahead": la,
+                "schema": 2, "status": "ERROR", "preset": preset, "lookahead": la,
                 "role": label, "error": str(e), "metrics_path": str(case_dir / "metrics.json"),
             }
             case_dir.mkdir(parents=True, exist_ok=True)
@@ -1065,17 +1288,19 @@ def cmd_final(args):
             rows_120.append(row)
             print(f"[final-120s] {label}: ERROR: {e}", file=sys.stderr, flush=True)
 
-    asset1080, m1080 = resolve_asset(args, "1080", work_dir, bin_path, x264_bin)
-    noop1080 = out_dir / "noop_1080.h264"
-    make_noop(bin_path, asset1080, noop1080)
+    asset1080, m1080, info1080 = resolve_asset(args, "1080", work_dir, bin_path, x264_bin)
+    noop1080_explicit = args.noop_1080 is not None
+    noop1080 = Path(args.noop_1080).resolve() if args.noop_1080 else out_dir / "noop_1080.h264"
+    if not noop1080_explicit:
+        make_noop(bin_path, asset1080, noop1080)
     rows_1080 = []
     for label, (preset, la) in [("finalist1", finalists[0]), ("finalist2", finalists[1])]:
         case_dir = out_dir / "1080p" / f"{preset}_la{la}"
         print(f"[final-1080p] {label} {preset} la={la} reps={args.confirm_reps} ...", flush=True)
         try:
             metrics = measure_case(
-                bin_path, x264_bin, x264_sha, asset1080, noop1080, case_dir,
-                preset, la, args.confirm_reps, 1, 240,
+                bin_path, x264_bin, x264_sha, asset1080, info1080, noop1080, noop1080_explicit,
+                case_dir, preset, la, args.confirm_reps, 1, 240,
             )
             metrics["metrics_path"] = str(case_dir / "metrics.json")
             metrics["role"] = label
@@ -1086,7 +1311,7 @@ def cmd_final(args):
         except Exception as e:  # noqa: BLE001
             had_error = True
             err_metrics = {
-                "schema": 1, "status": "ERROR", "preset": preset, "lookahead": la,
+                "schema": 2, "status": "ERROR", "preset": preset, "lookahead": la,
                 "role": label, "error": str(e), "metrics_path": str(case_dir / "metrics.json"),
             }
             case_dir.mkdir(parents=True, exist_ok=True)
@@ -1096,14 +1321,16 @@ def cmd_final(args):
             rows_1080.append(row)
             print(f"[final-1080p] {label}: ERROR: {e}", file=sys.stderr, flush=True)
 
+    noop720_sha = sha256_file(noop720) if noop720.is_file() else "N/A"
+    noop1080_sha = sha256_file(noop1080) if noop1080.is_file() else "N/A"
     md_path, json_path = write_summaries(
         out_dir, "Final RC/preset mid (120 s 720p + confirmación 1080p)",
         rows_120,
         [
             ("120 s (720p, loop=12)", rows_120,
-             f"Baseline `{args.baseline}` + finalistas `{args.finalist[0]}`, `{args.finalist[1]}`; asset: `{asset720}`; repeticiones: {args.reps}; x264 sha256: `{x264_sha}`."),
+             f"Baseline `{args.baseline}` + finalistas `{args.finalist[0]}`, `{args.finalist[1]}`; asset: `{asset720}` (source={info720.get('source')}, bitrate_kbps={info720.get('bitrate_kbps')}, deblock_idc={info720.get('deblock_idc')}); repeticiones: {args.reps}; binario: `{bin_path}` sha256 `{bin_sha}`; noop: `{noop720}` sha256 `{noop720_sha}`; x264 sha256: `{x264_sha}`."),
             ("Confirmación 1080p (10 s, finalistas)", rows_1080,
-             f"Asset 1080p: `{asset1080}`; repeticiones: {args.confirm_reps}; mismas métricas de validez sobre 240 frames."),
+             f"Asset 1080p: `{asset1080}` (source={info1080.get('source')}, bitrate_kbps={info1080.get('bitrate_kbps')}, deblock_idc={info1080.get('deblock_idc')}); repeticiones: {args.confirm_reps}; binario: `{bin_path}` sha256 `{bin_sha}`; noop: `{noop1080}` sha256 `{noop1080_sha}`; mismas métricas de validez sobre 240 frames."),
         ],
     )
     print(f"[final] resumen: {md_path}")
@@ -1115,6 +1342,8 @@ def add_common(parser):
     parser.add_argument("--bin", default=None, help="ruta a h264-stripe (o env H264_STRIPE_BIN)")
     parser.add_argument("--x264-bin", default=None, help="ruta a x264-stripe-enc (o env X264_BIN)")
     parser.add_argument("--work-dir", default=None, help="directorio de trabajo (o env WORK_DIR)")
+    parser.add_argument("--prepare-bin", default=None,
+                        help="binario para preparar assets nuevos (default: --bin experimental)")
     parser.add_argument("--allow-x264-sha-mismatch", action="store_true",
                         help="permite x264 con sha256 distinto del esperado")
 
@@ -1139,6 +1368,7 @@ def build_parser():
     add_common(ps)
     ps.add_argument("--asset-dir", default=None)
     ps.add_argument("--fixture", default=None)
+    ps.add_argument("--noop", default=None)
     ps.add_argument("--out-dir", default=None)
     ps.add_argument("--reps", type=int, default=3)
     ps.add_argument("--validate-frames", type=int, default=240)
@@ -1150,6 +1380,8 @@ def build_parser():
     pf.add_argument("--fixture", default=None)
     pf.add_argument("--asset-dir-1080", default=None)
     pf.add_argument("--fixture-1080", default=None)
+    pf.add_argument("--noop", default=None)
+    pf.add_argument("--noop-1080", default=None)
     pf.add_argument("--out-dir", default=None)
     pf.add_argument("--baseline", default="medium:40")
     pf.add_argument("--finalist", action="append", default=[])

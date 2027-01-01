@@ -49,7 +49,13 @@ En la librería (ejecutados por `cargo test --locked --lib` del CI):
 
 ## 2. Matriz prevista (ejecución local y serializada por el orquestador)
 
-### 2.1 Cribado corto (720p, 10 s = 240 frames, asset `stress_motion_720p`, `deblock_idc=2`)
+### 2.1 Cribado corto (720p, 10 s = 240 frames)
+
+Asset por defecto **de solo lectura**: `benchmarks/work/yt_lite/asset` (symlink al asset base; manifiesto con `bitrate_kbps=980`, `deblock_idc=2`, `preset=medium`, `encoder=x264-patched`). No se crea ni escribe ningún asset 720p nuevo salvo petición explícita (`--fixture` o `--asset-dir`). Si se pasa `--asset-dir` explícito debe existir con manifiesto y no se modifica; si se pasa `--fixture` explícito se prepara un asset derivado bajo `benchmarks/work/exp_mid/assets/` con `--bitrate 980` usando `--prepare-bin` (por defecto el binario experimental).
+
+Modo de salida aprobado (idéntico a la base) en rendimiento y validación de aislamiento:
+
+`--mode text --region 0,16,480,32 --text 'EN VIVO · #{chunk} · {time}' --text-bg transparent --dynamic-text --deblock-idc2`
 
 Repeticiones por caso: `3` (configurable con `--reps`). Orden serial:
 
@@ -72,7 +78,7 @@ Solo baseline (`medium:40`) y los **dos finalistas** elegidos a partir del criba
 
 ### 2.3 Confirmación rápida 1080p (1920x1080, 10 s = 240 frames)
 
-Solo los dos finalistas, con asset preparado desde `fixtures/stress_motion_1080p_10s.mp4` (`stripe_y=128`, `stripe_h=64`, `deblock_idc=2`), en serie.
+Solo los dos finalistas, en serie. Asset 1080p por defecto preparado desde `fixtures/stress_motion_1080p_10s.mp4` (`stripe_y=128`, `stripe_h=64`, `deblock_idc=2`, `--bitrate 980`, mismas opciones estructurales) bajo `benchmarks/work/exp_mid/assets/`; puede generarse con `--prepare-bin <binario-base>` si el orquestador quiere prepararlo con el binario base. También admite `--asset-dir-1080` / `--fixture-1080` explícitos.
 
 ### 2.4 Métricas exigidas y cómo se miden
 
@@ -80,11 +86,12 @@ Solo los dos finalistas, con asset preparado desde `fixtures/stress_motion_1080p
 - **RSS y PSS**: muestreo simultáneo cada 5 ms del árbol de procesos (`h264-stripe` + `ffmpeg` + `x264`) y de los procesos `x264` por separado, leyendo `/proc/<pid>/status` (`VmRSS`) y `/proc/<pid>/smaps_rollup` (`Pss`); se guardan picos y snapshot del pico de árbol/x264 en el JSON.
 - **CPU**: `(utime + stime) / wall * 100` del árbol de procesos con `CLK_TCK` real; se reporta mediana y máximo.
 - **chunk_kbps**: mínimo, máximo y desviación estándar poblacional de los `chunk_kbps` por chunk.
-- **PSNR/SSIM de `mid` sin texto frente a `mid` original**: salida de `splice --mode text --text ""` (recodifica `mid` sin pintar nada), crop de la franja `mid` en la salida frente a `asset/mid.h264`, primeros 240 frames, filtros `psnr` y `ssim` de FFmpeg.
-- **Saltos de luminancia en y=127/128 e y=191/192 frente a `noop`**: para cada frame se calcula el salto vertical `Y[y+1]-Y[y]` en ambas filas, candidato y `noop`, y se reporta `max_abs` y media de `|salto_candidato - salto_noop|` (más diferencia máxima de píxel en esas filas).
-- **Crops comparativos**: PNG por frame representativo (0, 47, 120) para `noop`, `mid sin texto`, `mid con texto` y `mid` original: costura superior, costura inferior y franja `mid` completa.
-- **`ffmpeg -v error` limpio**: decodificación completa de `noop`, salida sin texto y salida con texto; se exige código 0 y stderr vacío.
-- **Cero exacto en 8 zonas Y/C sobre 240 frames**: comparación `noop` vs salida con texto en `top_guard_Y`, `top_strict_Y`, `top_guard_C`, `top_strict_C`, `bot_guard_Y`, `bot_strict_Y`, `bot_guard_C`, `bot_strict_C`; se exige `mse=0` en todos los frames y planos (equivalente a `max_abs=0` exacto).
+- **PSNR/SSIM de `mid` sin texto frente a `mid` original**: pasada explícita sin texto con los mismos flags x264 estructurales y de deblock (`--mode text --text '' --text-bg transparent --deblock-idc2`, sin `--dynamic-text`, para no usar texto vacío con plantilla dinámica); crop de la franja `mid` en esa salida frente a `asset/mid.h264`, primeros 240 frames, filtros `psnr` y `ssim` de FFmpeg. Se documenta la diferencia: no pinta texto y omite `--dynamic-text`; el resto de flags estructurales (preset/lookahead/bitrate/deblock) coinciden con la salida aprobada.
+- **Saltos de luminancia en y=127/128 e y=191/192 frente a `noop`**: sobre la salida de aislamiento real (transparent+dynamic), para cada frame se calcula el salto vertical `Y[y+1]-Y[y]` en ambas filas, salida y `noop`, y se reporta `max_abs` y media de `|salto_salida - salto_noop|` (más diferencia máxima de píxel en esas filas).
+- **Crops comparativos**: PNG por frame representativo (0, 47, 120) para `noop`, `mid sin texto` (`quality_notx`), `mid con texto` (aislamiento real) y `mid` original: costura superior, costura inferior y franja `mid` completa.
+- **`ffmpeg -v error` limpio**: decodificación completa de `noop`, salida sin texto, salida de validación con texto y salida de rendimiento; se exige código 0 y stderr vacío.
+- **Cero exacto en 8 zonas Y/C sobre 240 frames**: comparación `noop` vs salida de aislamiento real (transparent+dynamic) en `top_guard_Y`, `top_strict_Y`, `top_guard_C`, `top_strict_C`, `bot_guard_Y`, `bot_strict_Y`, `bot_guard_C`, `bot_strict_C`; definición equivalente a `validate_iso.py` y se exige `mse=0` en todos los frames y planos (equivalente a `max_abs=0` exacto).
+- **Procedencia de `noop` y binarios**: por defecto cada ejecución genera su `noop` con el mismo binario experimental y lo registra con metadatos (SHA-256 del binario y del manifiesto del asset); si se reutiliza un `noop` existente se verifica que corresponda al mismo binario y asset. El orquestador puede pasar `--noop` explícito (y `--noop-1080` en la fase 1080p) para comparar contra un `noop` de la base; en ese caso se registra como explícito y se guarda su SHA-256. `metrics.json` registra SHA-256 del binario `h264-stripe`, del `noop`, del manifiesto del asset y de x264.
 
 ## 3. Scripts y comandos
 
@@ -94,24 +101,35 @@ Scripts versionables (no ejecutados por el subagente):
 - `scripts/exp_mid_rc_screen.sh` — cribado corto.
 - `scripts/exp_mid_rc_final.sh` — fase 120 s + confirmación 1080p.
 
-Variables/opciones habituales: `H264_STRIPE_BIN` (por defecto `target/release/h264-stripe`), `X264_BIN` (por defecto `bin/x264-stripe-enc`), `WORK_DIR` (por defecto `benchmarks/work/exp_mid`). Los scripts verifican el SHA-256 esperado de x264 antes de ejecutar.
+Variables/opciones habituales: `H264_STRIPE_BIN` (por defecto `target/release/h264-stripe`), `X264_BIN` (por defecto `bin/x264-stripe-enc`), `WORK_DIR` (por defecto `benchmarks/work/exp_mid`). Los scripts verifican el SHA-256 esperado de x264 antes de ejecutar. La ejecución es **estrictamente serial** (sin paralelizar casos ni repeticiones).
 
-Comandos previstos (el orquestador ejecuta en local, en serie, sin paralelizar):
+Comandos previstos (el orquestador ejecuta en local, en serie, sin paralelizar; usar explícitamente el binario del artefacto CI, x264 y el asset base de solo lectura):
 
 ```bash
-# Cribado corto: 10 casos x 3 repeticiones, 720p 10 s
-scripts/exp_mid_rc_screen.sh --reps 3
+# Cribado corto: 10 casos x 3 repeticiones, 720p 10 s, en serie
+scripts/exp_mid_rc_screen.sh \
+  --bin benchmarks/work/exp_mid/ci-bin/h264-stripe \
+  --x264-bin bin/x264-stripe-enc \
+  --asset-dir benchmarks/work/yt_lite/asset \
+  --reps 3
 
-# Fase larga 120 s (baseline + 2 finalistas) y confirmación 1080p
+# Fase larga 120 s (baseline + 2 finalistas) y confirmación 1080p, en serie.
 # Sustituir los finalistas por los elegidos tras el cribado.
+# Para comparar contra un noop de la base: añadir --noop <noop_base.h264>
+# (y --noop-1080 <noop_base_1080.h264> para la confirmación 1080p).
+# Para preparar el asset 1080p con el binario base: añadir
+# --prepare-bin <ruta-binario-base> (si no se indica, usa el binario experimental).
 scripts/exp_mid_rc_final.sh \
+  --bin benchmarks/work/exp_mid/ci-bin/h264-stripe \
+  --x264-bin bin/x264-stripe-enc \
+  --asset-dir benchmarks/work/yt_lite/asset \
   --baseline medium:40 \
   --finalist medium:10 \
   --finalist faster:10 \
   --reps 1 --confirm-reps 1
 ```
 
-Cada caso escribe `metrics.json`, `crops/*.png` y los resúmenes quedan en `summary.md`/`summary.json` bajo el directorio de salida (`benchmarks/work/exp_mid/...`, ignorado por git).
+Cada caso escribe `metrics.json` (con SHA-256 de binario, noop, manifiesto y x264), `crops/*.png` y los resúmenes quedan en `summary.md`/`summary.json` bajo el directorio de salida (`benchmarks/work/exp_mid/...`, ignorado por git).
 
 ## 4. CI y artefacto
 
@@ -133,7 +151,8 @@ file benchmarks/work/exp_mid/ci-bin/h264-stripe
 ldd benchmarks/work/exp_mid/ci-bin/h264-stripe || true
 ```
 
-- Run ID / commit CI / SHA-256 y tamaño del artefacto: **PENDIENTE de ejecución del workflow** (se registran al descargar el artefacto verde).
+- Run `53154804867` (commit CI `93346bf587f75cae098487796b0905e199d3a60a`, conclusión `success`, workflow `exp-build`).
+- Artefacto `h264-stripe-musl` (`h264-stripe`): SHA-256 `f1d986079cf7b9d7ce0b1a76b63026b4781bace6637980acd9ea2f3c9eb95a2a`, tamaño `1024808` bytes, `ELF 64-bit LSB pie executable, x86-64, static-pie linked, stripped`. El run correctivo posterior de esta rama se verifica y registra al descargar su artefacto en `benchmarks/work/exp_mid/ci-bin/`.
 
 ## 5. Hashes de referencia
 
@@ -143,7 +162,7 @@ ldd benchmarks/work/exp_mid/ci-bin/h264-stripe || true
 | Commit x264 | `0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee` |
 | Binario x264 esperado (`bin/x264-stripe-enc`) | `5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64` |
 | Parche `patches/x264-strict-vertical-bounds.patch` | `584fef60abcf44895ddc946cc88affde04387cfed12bd72f2c177ad6e9739920` |
-| Artefacto CI `h264-stripe-musl` | PENDIENTE |
+| Artefacto CI `h264-stripe-musl` (run `53154804867`, commit `93346bf`) | `f1d986079cf7b9d7ce0b1a76b63026b4781bace6637980acd9ea2f3c9eb95a2a` (1024808 bytes) |
 
 ## Validación local serializada: PENDIENTE
 
