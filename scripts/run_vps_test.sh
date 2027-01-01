@@ -13,6 +13,7 @@ Uso: ./run_vps_test.sh local|yt
 Variables de entorno:
   LOOPS        Número de vueltas del asset de 10 s (entero > 0).
   CHUNK_FRAMES Número de frames por chunk para splice (entero > 0; por defecto 48).
+  AUDIO_FILE   Nombre de archivo de audio dentro del bundle (por defecto audio_10s.aac).
   RAND_SEED    Semilla opcional u64 para {rand10} (añade --rand-seed).
   PIN_CPU=1    Fija la ejecución a CPU 0 con taskset -c 0 (si existe taskset).
   YT_KEY       Clave de emisión de YouTube (solo modo yt, obligatoria).
@@ -61,6 +62,7 @@ case "$MODE" in
 esac
 
 CHUNK_FRAMES=${CHUNK_FRAMES:-48}
+AUDIO_FILE=${AUDIO_FILE:-audio_10s.aac}
 
 case "$LOOPS" in
     ''|*[!0-9]*) die "LOOPS debe ser un entero positivo" ;;
@@ -71,6 +73,10 @@ case "$CHUNK_FRAMES" in
     ''|*[!0-9]*) die "CHUNK_FRAMES debe ser un entero positivo" ;;
 esac
 [ "$CHUNK_FRAMES" -gt 0 ] || die "CHUNK_FRAMES debe ser > 0"
+
+case "$AUDIO_FILE" in
+    ''|.|..|*/*) die "AUDIO_FILE debe ser un nombre de archivo relativo seguro" ;;
+esac
 
 if [ -n "${RAND_SEED:-}" ]; then
     case "$RAND_SEED" in
@@ -84,7 +90,7 @@ cd "$ROOT" || die "no se pudo entrar en $ROOT"
 
 for f in ./h264-stripe ./h264-stripe-dec ./x264-stripe-enc \
          ./asset/top.h264 ./asset/mid.h264 ./asset/bot.h264 \
-         ./asset/sps_pps.h264 ./asset/manifest.json ./audio_10s.aac; do
+         ./asset/sps_pps.h264 ./asset/manifest.json "./$AUDIO_FILE"; do
     [ -f "$f" ] || die "falta $f en el bundle"
 done
 [ -x ./h264-stripe ] || die "h264-stripe no es ejecutable"
@@ -226,7 +232,7 @@ set -- ./h264-stripe splice \
     --asset-dir asset \
     --out "$OUT" \
     --mux-engine rust \
-    --audio audio_10s.aac \
+    --audio "$AUDIO_FILE" \
     --encoder x264-patched \
     --x264-bin ./x264-stripe-enc \
     --decoder-bin ./h264-stripe-dec \
