@@ -4,6 +4,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 pub const X264_COMMIT: &str = "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee";
 pub const X264_PATCH_REL: &str = "patches/x264-strict-vertical-bounds.patch";
@@ -209,14 +210,33 @@ pub fn pipe_ffmpeg_to_x264(
     Ok(())
 }
 
-/// Encodes an in-memory raw YUV420p chunk through x264 stdin.
-pub fn encode_raw_with_x264(
+/// Reads VmRSS (kB) for a process from /proc; returns 0 if unavailable.
+pub fn proc_rss_kb(pid: u32) -> u64 {
+    let status = match fs::read_to_string(format!("/proc/{pid}/status")) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    for line in status.lines() {
+        if let Some(v) = line.strip_prefix("VmRSS:") {
+            return v.split_whitespace().next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(0);
+        }
+    }
+    0
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct X264RunStats {
+    pub peak_rss_kb: u64,
+}
+
+/// Encodes an in-memory raw YUV420p chunk through x264 stdin and samples peak child RSS.
+pub fn encode_raw_with_x264_stats(
     raw: &[u8],
     x264_bin: &Path,
     x264_args: &[String],
     work_dir: &Path,
     tag: &str,
-) -> Result<()> {
+) -> Result<X264RunStats> {
     if !x264_bin.is_file() {
         return Err(format!("x264 binario no existe: {}", x264_bin.display()));
     }
@@ -229,11 +249,30 @@ pub fn encode_raw_with_x264(
         .stderr(Stdio::from(log))
         .spawn()
         .map_err(|e| format!("x264 encode ({}): {e}", x264_bin.display()))?;
-    let write_res = {
-        let mut stdin = enc.stdin.take().ok_or("x264 sin stdin")?;
-        stdin.write_all(raw)
-    };
-    let status = enc.wait().map_err(|e| format!("esperando x264: {e}"))?;
+    let mut stdin = enc.stdin.take().ok_or("x264 sin stdin")?;
+    let pid = enc.id();
+    let mut peak_rss_kb = 0u64;
+    let (status_res, write_res) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> io::Result<()> {
+            stdin.write_all(raw)?;
+            stdin.flush()
+        });
+        let status_res = loop {
+            let rss = proc_rss_kb(pid);
+            if rss > peak_rss_kb { peak_rss_kb = rss; }
+            match enc.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) => std::thread::sleep(Duration::from_millis(2)),
+                Err(e) => break Err(format!("esperando x264: {e}")),
+            }
+        };
+        let write_res = match writer.join() {
+            Ok(r) => r.map_err(|e| format!("escribiendo raw a x264 stdin: {e}")),
+            Err(_) => Err("writer x264 stdin paniqueó".to_string()),
+        };
+        (status_res, write_res)
+    });
+    let status = status_res?;
     if !status.success() {
         return Err(format!(
             "x264 encode falló ({:?}): {}",
@@ -241,10 +280,19 @@ pub fn encode_raw_with_x264(
             read_log(&log_path)
         ));
     }
-    if let Err(e) = write_res {
-        return Err(format!("escribiendo raw a x264 stdin: {e}"));
-    }
-    Ok(())
+    write_res?;
+    Ok(X264RunStats { peak_rss_kb })
+}
+
+/// Encodes an in-memory raw YUV420p chunk through x264 stdin.
+pub fn encode_raw_with_x264(
+    raw: &[u8],
+    x264_bin: &Path,
+    x264_args: &[String],
+    work_dir: &Path,
+    tag: &str,
+) -> Result<()> {
+    encode_raw_with_x264_stats(raw, x264_bin, x264_args, work_dir, tag).map(|_| ())
 }
 
 /// Helper to drain a reader to bytes, used only in tests if needed.

@@ -4,13 +4,14 @@ use crate::bitstream::slice_header::{parse_slice_header, rewrite_slice, validate
 use crate::bitstream::sps::Sps;
 use crate::encoder::{self, EncoderKind, X264EncodeConfig};
 use crate::manifest::{FrameIdx, Manifest};
-use crate::overlay::{paint_blink, paint_text, Region};
+use crate::overlay::{paint_blink, paint_text_with, Region, TextBg};
 use crate::prepare::{extract_sps_pps, vcl_frame_spans};
 use crate::Result;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditMode { Noop, Text, Blink }
@@ -30,6 +31,11 @@ pub struct SpliceOptions {
     pub keep_intermediate: bool,
     pub encoder: Option<EncoderKind>,
     pub x264_bin: Option<PathBuf>,
+    pub text_bg: TextBg,
+    pub text_outline: bool,
+    pub loops: u32,
+    pub dynamic_text: bool,
+    pub telemetry: bool,
 }
 
 impl SpliceOptions {
@@ -40,8 +46,39 @@ impl SpliceOptions {
             repeat_sps_pps_every_idr: true, deblock_override: None,
             chunk_frames: 48, keep_intermediate: false,
             encoder: None, x264_bin: None,
+            text_bg: TextBg::Opaque, text_outline: false,
+            loops: 1, dynamic_text: false, telemetry: false,
         }
     }
+}
+
+pub fn format_mmss(secs: u64) -> String {
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+/// Expande `{chunk}` (1-based global), `{loop}` (1-based) y `{time}` (MM:SS).
+pub fn expand_text_template(template: &str, chunk: u64, loop_index: u64, time_secs: u64) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    while let Some(pos) = rest.find('{') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(tail) = after.strip_prefix("{chunk}") {
+            out.push_str(&chunk.to_string());
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{loop}") {
+            out.push_str(&loop_index.to_string());
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{time}") {
+            out.push_str(&format_mmss(time_secs));
+            rest = tail;
+        } else {
+            out.push('{');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn level_number(level: &str) -> Result<u32> {
@@ -94,6 +131,22 @@ fn slice_from_span(data: &[u8], idx: &FrameIdx) -> Result<Vec<u8>> {
     Err(format!("span sin NAL VCL en offset {start}"))
 }
 
+struct Piece {
+    name: String,
+    info_first_mb: u32,
+    data: Vec<u8>,
+    sps: Sps,
+    pps: Pps,
+    frames: Vec<FrameIdx>,
+}
+
+struct MidChunk {
+    data: Vec<u8>,
+    sps: Sps,
+    pps: Pps,
+    spans: Vec<(usize, usize, bool)>,
+}
+
 fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind: EncoderKind, x264_bin: Option<&Path>) -> Result<(Vec<u8>, Sps, Pps)> {
     let mid_info = m.stripe("mid").ok_or("manifest sin franja mid")?;
     let width = m.logical_w as usize;
@@ -143,7 +196,7 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
             let frame = &mut chunk_buf[fi * frame_size..(fi + 1) * frame_size];
             match opts.mode {
                 EditMode::Blink => paint_blink(frame, width, height, region, global_frame)?,
-                EditMode::Text => paint_text(frame, width, height, region, &text)?,
+                EditMode::Text => paint_text_with(frame, width, height, region, &text, opts.text_bg, opts.text_outline)?,
                 EditMode::Noop => {}
             }
             global_frame += 1;
@@ -258,6 +311,372 @@ fn write_annex_output(out: &str, data: &[u8], opts: &SpliceOptions, m: &Manifest
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn assemble_stream_chunk(
+    pieces: &[Piece],
+    m: &Manifest,
+    unified_sps: &Sps,
+    unified_pps: &Pps,
+    uni_data: &[u8],
+    repeat_sps_pps: bool,
+    header_written: &mut bool,
+    deblock_idc: u32,
+    max_frame_num: u32,
+    asset_frame_start: usize,
+    chunk_frames: usize,
+    loop_idx: u64,
+    gops_per_asset: u64,
+    mid_chunk: Option<&MidChunk>,
+) -> Result<Vec<u8>> {
+    let mut output = Vec::new();
+    for local in 0..chunk_frames {
+        let global = asset_frame_start + local;
+        let local_in_gop = local % m.gop as usize;
+        let expect_idr = local_in_gop == 0;
+        for p in pieces {
+            let key = if p.name == "mid" {
+                if let Some(mc) = mid_chunk {
+                    mc.spans[local].2
+                } else {
+                    p.frames[global].key
+                }
+            } else {
+                p.frames[global].key
+            };
+            if key != expect_idr {
+                return Err(format!("frame {global}: patrón key inconsistente ({} key={key} esperado {expect_idr})", p.name));
+            }
+        }
+        struct Prep { piece_idx: usize, parsed: crate::bitstream::slice_header::ParsedSlice }
+        let mut preps = Vec::new();
+        for (pi, p) in pieces.iter().enumerate() {
+            let edited_mid = p.name == "mid" && mid_chunk.is_some();
+            let (nal, psps, ppps) = if edited_mid {
+                let mc = mid_chunk.unwrap();
+                let (off, len, _key) = mc.spans[local];
+                let fidx = FrameIdx { offset: off as u64, length: len as u64, key: false };
+                let nal = slice_from_span(&mc.data, &fidx)?;
+                (nal, &mc.sps, &mc.pps)
+            } else {
+                let nal = slice_from_span(&p.data, &p.frames[global])?;
+                (nal, &p.sps, &p.pps)
+            };
+            let parsed = parse_slice_header(&nal, psps, ppps)
+                .map_err(|e| format!("{} frame {global}: {e}", p.name))?;
+            if parsed.is_idr != expect_idr {
+                return Err(format!("{} frame {global}: IDR={} esperado {}", p.name, parsed.is_idr, expect_idr));
+            }
+            if parsed.header.first_mb_in_slice != 0 {
+                return Err(format!("{} frame {global}: first_mb pieza {} != 0", p.name, parsed.header.first_mb_in_slice));
+            }
+            preps.push(Prep { piece_idx: pi, parsed });
+        }
+        let canonical_poc = preps.iter().find_map(|x| x.parsed.header.pic_order_cnt_lsb);
+        if let Some(poc) = canonical_poc {
+            for x in &preps {
+                if let Some(v) = x.parsed.header.pic_order_cnt_lsb {
+                    if v != poc {
+                        return Err(format!("frame {global}: pic_order_cnt_lsb difiere entre franjas ({v} vs {poc})"));
+                    }
+                }
+            }
+        }
+        if expect_idr && (repeat_sps_pps || !*header_written) {
+            output.extend_from_slice(uni_data);
+            *header_written = true;
+        }
+        let frame_num = (local_in_gop as u32) % max_frame_num;
+        let gop_global = loop_idx * gops_per_asset + (global / m.gop as usize) as u64;
+        let idr_pic_id = if expect_idr { Some((gop_global % 65536) as u32) } else { None };
+        for prep in preps {
+            let p = &pieces[prep.piece_idx];
+            let edited_mid = p.name == "mid" && mid_chunk.is_some();
+            let (psps, ppps) = if edited_mid {
+                let mc = mid_chunk.unwrap();
+                (&mc.sps, &mc.pps)
+            } else {
+                (&p.sps, &p.pps)
+            };
+            let rewritten = rewrite_slice(
+                &prep.parsed, psps, ppps, unified_sps, unified_pps,
+                &RewriteParams {
+                    first_mb_in_slice: p.info_first_mb,
+                    frame_num,
+                    idr_pic_id,
+                    pic_order_cnt_lsb: canonical_poc,
+                    deblock_idc,
+                },
+            ).map_err(|e| format!("{} frame {global}: {e}", p.name))?;
+            output.extend_from_slice(&[0, 0, 0, 1]);
+            output.extend_from_slice(&rewritten);
+        }
+    }
+    Ok(output)
+}
+
+fn encode_mid_chunk_ffmpeg(
+    raw: &[u8],
+    m: &Manifest,
+    width: usize,
+    height: usize,
+    out_path: &Path,
+) -> Result<()> {
+    let mut enc = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+               "-s", &format!("{width}x{height}"), "-framerate", &m.fps.to_string(), "-i", "pipe:0",
+               "-an", "-c:v", "libx264", "-preset", &m.preset, "-profile:v", "high",
+               "-level:v", &level_number(&m.level)?.to_string(), "-threads", "1"])
+        .args(rate_args_from_manifest(m))
+        .args(["-pix_fmt", "yuv420p", "-x264-params", &x264_params_from_manifest(m),
+               "-f", "h264", out_path.to_str().ok_or("chunk path no UTF-8")?])
+        .stdin(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("ffmpeg encode mid: {e}"))?;
+    let write_res = {
+        let mut sin = enc.stdin.take().ok_or("encoder sin stdin")?;
+        sin.write_all(raw)
+    };
+    let out = enc.wait_with_output().map_err(|e| format!("esperando encoder mid: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("encoder mid falló: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    if let Err(e) = write_res {
+        return Err(format!("escribiendo encoder mid: {e}"));
+    }
+    Ok(())
+}
+
+fn streaming_splice(
+    opts: &SpliceOptions,
+    m: &Manifest,
+    unified_sps: &Sps,
+    unified_pps: &Pps,
+    uni_data: &[u8],
+    manifest_encoder: EncoderKind,
+    x264_bin: Option<&Path>,
+) -> Result<()> {
+    if opts.loops == 0 { return Err("--loop debe ser > 0".into()); }
+    if opts.chunk_frames == 0 || opts.chunk_frames % m.gop != 0 {
+        return Err(format!("--chunk-frames={} debe ser múltiplo de GOP {}", opts.chunk_frames, m.gop));
+    }
+    let chunk_frames = opts.chunk_frames as usize;
+    if m.frame_count as usize % chunk_frames != 0 {
+        return Err(format!("streaming: frame_count {} no es múltiplo de chunk_frames {}", m.frame_count, chunk_frames));
+    }
+    if m.frame_count % m.gop != 0 {
+        return Err(format!("streaming: frame_count {} no es múltiplo de GOP {}", m.frame_count, m.gop));
+    }
+    let chunks_per_asset = m.frame_count as usize / chunk_frames;
+    let gops_per_asset = (m.frame_count / m.gop) as u64;
+    let deblock_idc = opts.deblock_override.unwrap_or(m.deblock_idc);
+    if deblock_idc != 1 && deblock_idc != 2 { return Err("deblock idc debe ser 1 o 2".into()); }
+    let max_frame_num = unified_sps.max_frame_num();
+
+    let mut stripe_names: Vec<&str> = m.stripes.iter().map(|s| s.name.as_str()).collect();
+    let order = ["top", "mid", "bot"];
+    stripe_names.sort_by_key(|n| order.iter().position(|o| o == n).unwrap_or(99));
+    if !stripe_names.contains(&"mid") { return Err("manifest sin franja mid".into()); }
+
+    let mut pieces: Vec<Piece> = Vec::new();
+    for name in &stripe_names {
+        let st = m.stripe(name).ok_or_else(|| format!("manifest sin stripe {name}"))?;
+        let d = fs::read(opts.asset_dir.join(&st.file)).map_err(|e| format!("{}: {e}", st.file))?;
+        let (sps, pps) = load_piece_pps(&d, unified_sps, unified_pps, &st.file)?;
+        let frames = m.frames_for_stripe(name)?;
+        if frames.len() != m.frame_count as usize {
+            return Err(format!("{}: frames {} != manifest {}", name, frames.len(), m.frame_count));
+        }
+        pieces.push(Piece { name: (*name).to_string(), info_first_mb: st.first_mb, data: d, sps, pps, frames });
+    }
+
+    let mid_info = m.stripe("mid").ok_or("manifest sin franja mid")?;
+    let width = m.logical_w as usize;
+    let height = mid_info.visible_h as usize;
+    let region = if opts.mode != EditMode::Noop {
+        let r = opts.region.ok_or("modo de edición requiere --region")?;
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err(format!("mid {width}x{height} no es par (YUV420p)"));
+        }
+        r.validate(width, height)?;
+        Some(r)
+    } else { None };
+    let frame_size = width * height * 3 / 2;
+    let template = opts.text.clone().unwrap_or_else(|| "h264-stripe".into());
+    let mid_path = opts.asset_dir.join(&mid_info.file);
+
+    let mut sink: Box<dyn Write> = if opts.out == "-" {
+        if opts.mux_audio { return Err("--mux-audio no es compatible con --out -".into()); }
+        Box::new(std::io::stdout())
+    } else {
+        if opts.mux_audio { return Err("--mux-audio no es compatible con streaming".into()); }
+        let p = Path::new(&opts.out);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| format!("creando dir: {e}"))?;
+            }
+        }
+        Box::new(fs::File::create(p).map_err(|e| format!("creando {}: {e}", p.display()))?)
+    };
+
+    let tmp = std::env::temp_dir().join(format!("h264-stripe-stream-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).map_err(|e| format!("tmp streaming: {e}"))?;
+
+    let mut header_written = false;
+    let mut first_mid_sps: Option<Sps> = None;
+    let mut first_mid_pps: Option<Pps> = None;
+    let mut global_chunk_index = 0u64;
+    let loops = opts.loops as u64;
+    let mut stopped_early = false;
+
+    for loop_idx in 0..loops {
+        let mut dec_opt = if opts.mode != EditMode::Noop {
+            let mut cmd = Command::new("ffmpeg");
+            cmd.args(["-v", "error", "-i", mid_path.to_str().ok_or("mid path no UTF-8")?,
+                      "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+                .stdout(Stdio::piped()).stderr(Stdio::inherit());
+            Some(cmd.spawn().map_err(|e| format!("ffmpeg decode mid: {e}"))?)
+        } else { None };
+        let mut dec_out = match dec_opt.as_mut() {
+            Some(child) => Some(child.stdout.take().ok_or("ffmpeg decode sin stdout")?),
+            None => None,
+        };
+        let mut frames_read_loop = 0usize;
+        for chunk_in_asset in 0..chunks_per_asset {
+            let t_chunk = Instant::now();
+            let asset_frame_start = chunk_in_asset * chunk_frames;
+            let mut x264_rss_kb = 0u64;
+            let mut dec_rss_kb = 0u64;
+            let mut mid_chunk_opt: Option<MidChunk> = None;
+            if let Some(dec_child) = dec_opt.as_ref() {
+                let chunk_bytes = frame_size * chunk_frames;
+                let mut raw = vec![0u8; chunk_bytes];
+                let mut got = 0usize;
+                {
+                    let out = dec_out.as_mut().ok_or("decoder mid sin stdout")?;
+                    while got < chunk_bytes {
+                        let n = out.read(&mut raw[got..]).map_err(|e| format!("leyendo raw mid: {e}"))?;
+                        if n == 0 { break; }
+                        got += n;
+                    }
+                }
+                if got != chunk_bytes {
+                    return Err(format!("raw mid incompleto en loop {} chunk {}: {got} != {chunk_bytes}",
+                        loop_idx + 1, chunk_in_asset + 1));
+                }
+                frames_read_loop += chunk_frames;
+                dec_rss_kb = crate::encoder::proc_rss_kb(dec_child.id());
+                let text = if opts.dynamic_text {
+                    let time_secs = (global_chunk_index * chunk_frames as u64) / m.fps.max(1) as u64;
+                    expand_text_template(&template, global_chunk_index + 1, loop_idx + 1, time_secs)
+                } else {
+                    template.clone()
+                };
+                let region = region.unwrap();
+                for fi in 0..chunk_frames {
+                    let frame = &mut raw[fi * frame_size..(fi + 1) * frame_size];
+                    match opts.mode {
+                        EditMode::Blink => paint_blink(frame, width, height, region, (asset_frame_start + fi) as u64)?,
+                        EditMode::Text => paint_text_with(frame, width, height, region, &text, opts.text_bg, opts.text_outline)?,
+                        EditMode::Noop => {}
+                    }
+                }
+                let chunk_path = tmp.join(format!("mid_l{}_c{}.h264", loop_idx, chunk_in_asset));
+                let tag = format!("mid_l{}_c{}", loop_idx, chunk_in_asset);
+                match manifest_encoder {
+                    EncoderKind::X264Patched => {
+                        let bin = x264_bin.ok_or("streaming x264-patched sin binario")?;
+                        let cfg = X264EncodeConfig {
+                            width: width as u32, height: height as u32, fps: m.fps, gop: m.gop,
+                            level: m.level.clone(), preset: m.preset.clone(), crf: m.crf,
+                            bitrate_kbps: m.bitrate_kbps, deblock_idc: m.deblock_idc,
+                            strict_vertical_bounds: true, rc_lookahead: encoder::RC_LOOKAHEAD,
+                        };
+                        let args = cfg.args(&chunk_path);
+                        let stats = encoder::encode_raw_with_x264_stats(&raw, bin, &args, &tmp, &tag)?;
+                        x264_rss_kb = stats.peak_rss_kb;
+                    }
+                    EncoderKind::Ffmpeg => {
+                        encode_mid_chunk_ffmpeg(&raw, m, width, height, &chunk_path)?;
+                    }
+                }
+                let chunk_data = fs::read(&chunk_path).map_err(|e| format!("leyendo chunk: {e}"))?;
+                let _ = fs::remove_file(&chunk_path);
+                let (csps, cpps) = extract_sps_pps(&chunk_data)?;
+                validate_sps_compatible(&csps, unified_sps)?;
+                validate_pps_compatible(&cpps, unified_pps)?;
+                if let Some(ref fsps) = first_mid_sps {
+                    if *fsps != csps { return Err("SPS cambió entre chunks de mid".into()); }
+                } else { first_mid_sps = Some(csps.clone()); }
+                if let Some(ref fpps) = first_mid_pps {
+                    if *fpps != cpps { return Err("PPS cambió entre chunks de mid".into()); }
+                } else { first_mid_pps = Some(cpps.clone()); }
+                let spans = vcl_frame_spans(&chunk_data)?;
+                if spans.len() != chunk_frames {
+                    return Err(format!("mid editado: frames {} != chunk {}", spans.len(), chunk_frames));
+                }
+                for (i, (_, _, key)) in spans.iter().enumerate() {
+                    let expect = (asset_frame_start + i) % m.gop as usize == 0;
+                    if *key != expect {
+                        return Err(format!("mid editado: frame {} key={key} esperado {expect}", asset_frame_start + i));
+                    }
+                }
+                mid_chunk_opt = Some(MidChunk { data: chunk_data, sps: csps, pps: cpps, spans });
+            }
+
+            let chunk_out = assemble_stream_chunk(
+                &pieces, m, unified_sps, unified_pps, uni_data,
+                opts.repeat_sps_pps_every_idr, &mut header_written,
+                deblock_idc, max_frame_num, asset_frame_start, chunk_frames,
+                loop_idx, gops_per_asset, mid_chunk_opt.as_ref(),
+            )?;
+            let encode_ms = t_chunk.elapsed().as_secs_f64() * 1000.0;
+            let bytes = chunk_out.len();
+            let chunk_duration_s = chunk_frames as f64 / m.fps.max(1) as f64;
+            let chunk_kbps = bytes as f64 * 8.0 / chunk_duration_s.max(1e-9) / 1000.0;
+            match sink.write_all(&chunk_out).and_then(|_| sink.flush()) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => { stopped_early = true; break; }
+                Err(e) => return Err(format!("escribiendo salida streaming: {e}")),
+            }
+            if opts.telemetry {
+                let rss_rust_mb = crate::encoder::proc_rss_kb(std::process::id()) as f64 / 1024.0;
+                let rss_x264_mb = x264_rss_kb as f64 / 1024.0;
+                let rss_dec_mb = dec_rss_kb as f64 / 1024.0;
+                eprintln!(
+                    "[telemetry] chunk={} encode_ms={:.1} bytes={} chunk_kbps={:.1} rss_rust_mb={:.1} rss_x264_mb={:.1} rss_dec_mb={:.1}",
+                    global_chunk_index + 1, encode_ms, bytes, chunk_kbps, rss_rust_mb, rss_x264_mb, rss_dec_mb
+                );
+            }
+            global_chunk_index += 1;
+        }
+        if stopped_early {
+            drop(dec_out);
+            if let Some(mut child) = dec_opt.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            break;
+        }
+        if let Some(mut out) = dec_out.take() {
+            let mut extra = [0u8; 1];
+            let n = out.read(&mut extra).map_err(|e| format!("leyendo fin raw mid: {e}"))?;
+            if n != 0 {
+                return Err(format!("mid decode devolvió frames extra en loop {}", loop_idx + 1));
+            }
+        }
+        if let Some(mut child) = dec_opt.take() {
+            let st = child.wait().map_err(|e| format!("esperando decoder mid: {e}"))?;
+            if !st.success() { return Err(format!("decoder mid falló en loop {}: {:?}", loop_idx + 1, st.code())); }
+            if frames_read_loop != m.frame_count as usize {
+                return Err(format!("mid editado: frames {} != manifest {} en loop {}", frames_read_loop, m.frame_count, loop_idx + 1));
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
 pub fn splice(opts: &SpliceOptions) -> Result<()> {
     let m = Manifest::load_file(&opts.asset_dir.join("manifest.json"))?;
     let manifest_encoder = EncoderKind::parse(&m.encoder)?;
@@ -277,6 +696,9 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
     } else { None };
     let uni_data = fs::read(opts.asset_dir.join("sps_pps.h264")).map_err(|e| format!("sps_pps.h264: {e}"))?;
     let (unified_sps, unified_pps) = extract_sps_pps(&uni_data)?;
+    if opts.out == "-" || opts.loops > 1 || opts.dynamic_text || opts.telemetry {
+        return streaming_splice(opts, &m, &unified_sps, &unified_pps, &uni_data, effective_encoder, x264_bin.as_deref());
+    }
 
     let mut stripe_names: Vec<&str> = m.stripes.iter().map(|s| s.name.as_str()).collect();
     // Orden canónico de barrido.
@@ -284,7 +706,6 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
     stripe_names.sort_by_key(|n| order.iter().position(|o| o == n).unwrap_or(99));
     if !stripe_names.contains(&"mid") { return Err("manifest sin franja mid".into()); }
 
-    struct Piece { name: String, info_first_mb: u32, data: Vec<u8>, sps: Sps, pps: Pps, frames: Vec<FrameIdx> }
     let mut pieces: Vec<Piece> = Vec::new();
     let mut edited_mid_data: Option<(Vec<u8>, Sps, Pps)> = None;
     if opts.mode != EditMode::Noop {
@@ -391,4 +812,32 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
     }
     write_annex_output(&opts.out, &output, opts, &m)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_text_template_replaces_all_placeholders() {
+        assert_eq!(
+            expand_text_template("EN VIVO · #{chunk} · {time}", 1, 1, 0),
+            "EN VIVO · #1 · 00:00"
+        );
+        assert_eq!(
+            expand_text_template("EN VIVO · #{chunk} · {time}", 60, 12, 118),
+            "EN VIVO · #60 · 01:58"
+        );
+        assert_eq!(
+            expand_text_template("L{loop}/C{chunk}/{chunk}/{time}", 7, 2, 65),
+            "L2/C7/7/01:05"
+        );
+    }
+
+    #[test]
+    fn dynamic_text_template_leaves_unknown_braces() {
+        assert_eq!(expand_text_template("A {foo} {chunk}", 3, 1, 4), "A {foo} 3");
+        assert_eq!(format_mmss(0), "00:00");
+        assert_eq!(format_mmss(125), "02:05");
+    }
 }

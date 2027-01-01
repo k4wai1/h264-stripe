@@ -2,12 +2,12 @@ use h264_stripe::encoder::EncoderKind;
 use h264_stripe::inspect::{inspect_asset, inspect_input};
 use h264_stripe::prepare::{prepare, PrepareOptions};
 use h264_stripe::splice::{splice, EditMode, SpliceOptions};
-use h264_stripe::overlay::Region;
+use h264_stripe::overlay::{Region, TextBg};
 use h264_stripe::Result;
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> --stripe-y <px> --stripe-h <px> [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--mux-audio] [--no-deblock|--deblock-idc2] [--chunk-frames N]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]");
+    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> --stripe-y <px> --stripe-h <px> [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--no-deblock|--deblock-idc2] [--chunk-frames N] [--loop N] [--dynamic-text] [--telemetry]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]");
 }
 
 fn need<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
@@ -96,6 +96,21 @@ fn cmd_splice(args: &[String]) -> Result<()> {
             }
             "--no-deblock" => opts.deblock_override=Some(1),
             "--deblock-idc2" => opts.deblock_override=Some(2),
+            "--text-bg" => opts.text_bg=TextBg::parse(need(args,&mut i,"--text-bg")?)?,
+            "--text-outline" => {
+                if let Some(v)=args.get(i+1) {
+                    if *v=="true" { opts.text_outline=true; i+=1; }
+                    else if *v=="false" { opts.text_outline=false; i+=1; }
+                    else { opts.text_outline=true; }
+                } else { opts.text_outline=true; }
+            }
+            "--loop" => {
+                let v=need(args,&mut i,"--loop")?.parse::<u32>().map_err(|_| "--loop inválido")?;
+                if v==0 { return Err("--loop debe ser > 0".into()); }
+                opts.loops=v;
+            }
+            "--dynamic-text" => opts.dynamic_text=true,
+            "--telemetry" => opts.telemetry=true,
             "--chunk-frames" => opts.chunk_frames=need(args,&mut i,"--chunk-frames")?.parse::<u32>().map_err(|_| "chunk-frames inválido")?,
             "--delay" => { let _=need(args,&mut i,"--delay")?; }
             "--keep-intermediate" => opts.keep_intermediate=true,
