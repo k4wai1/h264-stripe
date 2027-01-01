@@ -558,7 +558,10 @@ impl FontRenderer {
         None
     }
 
-    fn layout_line(&mut self, text: &str, px: f32, outline: bool) -> (Vec<PlacedGlyph>, usize) {
+    /// Calcula posiciones y advances con `Font::metrics` sin rasterizar ni
+    /// tocar la caché de glifos. Las métricas son las mismas que usa
+    /// `Font::rasterize`, por lo que el ancho y el layout no cambian.
+    fn layout_line(&self, text: &str, px: f32, outline: bool) -> (Vec<PlacedGlyph>, usize) {
         let mut glyphs = Vec::new();
         let mut pen = 0.0f32;
         for ch in text.chars() {
@@ -574,24 +577,16 @@ impl FontRenderer {
                 continue;
             };
             let key = GlyphKey::new(font_idx, px, glyph_ch, outline);
-            let (xmin, ymin, width, height, advance) = {
-                let fonts = &self.fonts;
-                let cache = &mut self.cache;
-                let g = cache.get_or_insert_with(key, || {
-                    let (m, bitmap) = fonts[font_idx].rasterize(glyph_ch, px);
-                    RasterGlyph {
-                        xmin: m.xmin,
-                        ymin: m.ymin,
-                        width: m.width,
-                        height: m.height,
-                        advance_width: m.advance_width,
-                        coverage: bitmap,
-                    }
-                });
-                (g.xmin, g.ymin, g.width, g.height, g.advance_width)
-            };
-            glyphs.push(PlacedGlyph { key, pen_x: pen, xmin, ymin, width, height });
-            pen += advance;
+            let m = self.fonts[font_idx].metrics(glyph_ch, px);
+            glyphs.push(PlacedGlyph {
+                key,
+                pen_x: pen,
+                xmin: m.xmin,
+                ymin: m.ymin,
+                width: m.width,
+                height: m.height,
+            });
+            pen += m.advance_width;
         }
         let width = if pen > 0.0 { pen.ceil() as usize } else { 0 };
         (glyphs, width)
@@ -784,14 +779,39 @@ pub fn paint_text_fonts(
     let start_x = clip.x as i32 + offset_x;
 
     let mut mask = vec![0u8; clip.w * clip.h];
+    let clip_x0 = clip.x as i32;
+    let clip_y0 = clip.y as i32;
+    let clip_x1 = (clip.x + clip.w) as i32;
+    let clip_y1 = (clip.y + clip.h) as i32;
+    // El contorno de 1 px puede alcanzar una caja de glifo adyacente al clip.
+    let outline_margin = if outline { 1 } else { 0 };
     for g in &glyphs {
         if g.width == 0 || g.height == 0 {
             continue;
         }
         let glyph_x = start_x + g.pen_x.round() as i32 + g.xmin;
         let glyph_y = baseline_y - (g.ymin + g.height as i32);
+        if glyph_x - outline_margin >= clip_x1
+            || glyph_x + g.width as i32 + outline_margin <= clip_x0
+            || glyph_y - outline_margin >= clip_y1
+            || glyph_y + g.height as i32 + outline_margin <= clip_y0
+        {
+            continue;
+        }
+        let key = g.key;
+        let fonts = &renderer.fonts;
         let cache = &mut renderer.cache;
-        let Some(rg) = cache.get(&g.key) else { continue };
+        let rg = cache.get_or_insert_with(key, || {
+            let (m, bitmap) = fonts[key.font_idx].rasterize(key.ch, px);
+            RasterGlyph {
+                xmin: m.xmin,
+                ymin: m.ymin,
+                width: m.width,
+                height: m.height,
+                advance_width: m.advance_width,
+                coverage: bitmap,
+            }
+        });
         for gy in 0..g.height {
             for gx in 0..g.width {
                 if rg.coverage[gy * g.width + gx] < 128 {
@@ -799,15 +819,11 @@ pub fn paint_text_fonts(
                 }
                 let px_i = glyph_x + gx as i32;
                 let py_i = glyph_y + gy as i32;
-                if px_i < clip.x as i32
-                    || px_i >= (clip.x + clip.w) as i32
-                    || py_i < clip.y as i32
-                    || py_i >= (clip.y + clip.h) as i32
-                {
+                if px_i < clip_x0 || px_i >= clip_x1 || py_i < clip_y0 || py_i >= clip_y1 {
                     continue;
                 }
-                let rx = (px_i - clip.x as i32) as usize;
-                let ry = (py_i - clip.y as i32) as usize;
+                let rx = (px_i - clip_x0) as usize;
+                let ry = (py_i - clip_y0) as usize;
                 mask[ry * clip.w + rx] = 1;
             }
         }
@@ -1221,6 +1237,154 @@ mod tests {
         }
         assert_eq!(calls, 4, "fuente/tamaño/glifo/outline forman parte de la clave");
         assert_eq!(bounded.len(), 4);
+    }
+
+    fn load_system_font_for_regression() -> Option<FontRenderer> {
+        let candidates = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/FreeSans.ttf",
+            "/usr/share/fonts/OTF/NimbusSans-Regular.otf",
+        ];
+        for path in candidates {
+            if !std::path::Path::new(path).is_file() {
+                continue;
+            }
+            if let Ok(renderer) = FontRenderer::from_paths(&[PathBuf::from(path)]) {
+                return Some(renderer);
+            }
+        }
+        eprintln!("skip: no hay fuente de sistema disponible para test de fontdue");
+        None
+    }
+
+    #[test]
+    fn measure_long_text_does_not_rasterize_or_fill_cache() {
+        let Some(mut renderer) = load_system_font_for_regression() else {
+            return;
+        };
+        let long_text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".repeat(20);
+        let w_no_outline = measure_text_fonts(&mut renderer, &long_text, 32, false);
+        let w_outline = measure_text_fonts(&mut renderer, &long_text, 32, true);
+        assert!(w_no_outline > 0);
+        assert_eq!(w_no_outline, w_outline, "outline no altera el ancho medido");
+        assert!(
+            renderer.cache.is_empty(),
+            "measure_text_fonts no debe rasterizar ni llenar la caché"
+        );
+    }
+
+    #[test]
+    fn paint_long_text_caches_only_visible_glyphs_and_cache_stays_bounded() {
+        let Some(mut renderer) = load_system_font_for_regression() else {
+            return;
+        };
+        assert_eq!(renderer.cache.capacity(), GLYPH_CACHE_CAPACITY);
+        assert_eq!(renderer.cache.capacity(), 512);
+        let (w, h) = (80usize, 32usize);
+        let mut frame = vec![0u8; w * h * 3 / 2];
+        for v in &mut frame[..w * h] { *v = 100; }
+        let clip = Region { x: 10, y: 0, w: 24, h: 32 };
+        let long_text = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".repeat(8);
+        let width = measure_text_fonts(&mut renderer, &long_text, clip.h, true);
+        assert!(width > clip.w, "el texto largo debe exceder el clip");
+        assert!(renderer.cache.is_empty());
+        paint_text_fonts(
+            &mut frame, w, h, clip, &long_text, TextBg::Transparent, true, 0, &mut renderer,
+        ).unwrap();
+        let cached = renderer.cache.len();
+        assert!(cached > 0, "debe cachear los glifos visibles");
+        assert!(
+            cached <= 8,
+            "solo deben rasterizarse glifos visibles, no el texto completo (cache={cached})"
+        );
+        assert!(renderer.cache.len() <= 512);
+        assert_eq!(renderer.cache.capacity(), 512);
+        let cached_after_first = renderer.cache.len();
+        paint_text_fonts(
+            &mut frame, w, h, clip, &long_text, TextBg::Transparent, true, 0, &mut renderer,
+        ).unwrap();
+        assert_eq!(renderer.cache.len(), cached_after_first);
+        assert!(renderer.cache.len() <= 512);
+    }
+
+    #[test]
+    fn visible_glyphs_are_not_dropped_when_cache_evicts() {
+        let Some(mut small) = load_system_font_for_regression() else {
+            return;
+        };
+        let Some(mut normal) = load_system_font_for_regression() else {
+            return;
+        };
+        small.cache = GlyphCache::new(1);
+        let (w, h) = (120usize, 32usize);
+        let init = vec![100u8; w * h * 3 / 2];
+        let mut frame_small = init.clone();
+        let mut frame_normal = init;
+        let clip = Region { x: 0, y: 0, w: 120, h: 32 };
+        paint_text_fonts(
+            &mut frame_small, w, h, clip, "ABCDE", TextBg::Transparent, true, 0, &mut small,
+        ).unwrap();
+        paint_text_fonts(
+            &mut frame_normal, w, h, clip, "ABCDE", TextBg::Transparent, true, 0, &mut normal,
+        ).unwrap();
+        assert_eq!(small.cache.len(), 1);
+        assert!(small.cache.len() <= 512);
+        assert_eq!(
+            frame_small, frame_normal,
+            "la evicción no debe hacer desaparecer glifos visibles ya pintados"
+        );
+    }
+
+    #[test]
+    fn cjk_long_text_only_caches_visible_glyphs_if_font_available() {
+        let candidates = [
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.otf",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.otf",
+            "/usr/share/fonts/truetype/noto/NotoSerifCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/truetype/arphic/uming.ttc",
+            "/usr/share/fonts/truetype/fonts-japanese-gothic.ttf",
+        ];
+        let mut renderer = None;
+        for path in candidates {
+            if !std::path::Path::new(path).is_file() {
+                continue;
+            }
+            if let Ok(candidate) = FontRenderer::from_paths(&[PathBuf::from(path)]) {
+                if candidate.fonts.iter().any(|f| f.has_glyph('漢') && f.has_glyph('字')) {
+                    renderer = Some(candidate);
+                    break;
+                }
+            }
+        }
+        let Some(mut renderer) = renderer else {
+            eprintln!("skip: no hay fuente de sistema con glifos CJK para el test de regresión");
+            return;
+        };
+        let cjk_text = "漢字日本語中文測試文字".repeat(20);
+        let (w, h) = (80usize, 32usize);
+        let mut frame = vec![0u8; w * h * 3 / 2];
+        let clip = Region { x: 10, y: 0, w: 32, h: 32 };
+        let width = measure_text_fonts(&mut renderer, &cjk_text, clip.h, true);
+        assert!(width > clip.w);
+        assert!(renderer.cache.is_empty(), "medir CJK no debe rasterizar");
+        paint_text_fonts(
+            &mut frame, w, h, clip, &cjk_text, TextBg::Transparent, true, 0, &mut renderer,
+        ).unwrap();
+        let cached = renderer.cache.len();
+        assert!(cached > 0, "debe cachear glifos CJK visibles");
+        assert!(
+            cached <= 8,
+            "no deben rasterizarse los cientos de caracteres CJK fuera del clip (cache={cached})"
+        );
+        assert!(renderer.cache.len() <= 512);
+        assert_eq!(renderer.cache.capacity(), 512);
     }
 
     #[test]
