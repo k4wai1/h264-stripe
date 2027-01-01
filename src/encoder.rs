@@ -29,6 +29,21 @@ pub fn parse_mid_rc_lookahead(s: &str) -> Result<u32> {
         .map_err(|_| format!("mid-rc-lookahead inválido '{s}' (entero >= 0)"))
 }
 
+/// Ajuste automático que x264 aplica en `x264_validate_parameters` a
+/// `analyse.i_chroma_qp_offset` cuando psy-RDO está activo (por defecto
+/// `b_psy=1`, `f_psy_rd=1.0`, `f_psy_trellis=0`):
+/// `i_psy_rd = subpel_refine >= 6 ? FIX8(f_psy_rd) : 0` y, si es distinto de 0,
+/// resta 2 al offset (1 si `f_psy_rd < 0.25`).
+/// Para los presets soportados: medium (subpel 7) => -2; faster (4),
+/// veryfast (2), superfast (1) => 0.
+pub fn x264_preset_chroma_qp_adjust(preset: &str) -> Result<i32> {
+    match preset {
+        "medium" => Ok(-2),
+        "faster" | "veryfast" | "superfast" => Ok(0),
+        other => Err(format!("preset sin ajuste chroma_qp conocido: '{other}'")),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderKind {
     Ffmpeg,
@@ -67,6 +82,7 @@ pub struct X264EncodeConfig {
     pub deblock_idc: u32,
     pub strict_vertical_bounds: bool,
     pub rc_lookahead: u32,
+    pub chroma_qp_offset: i32,
 }
 
 impl X264EncodeConfig {
@@ -92,7 +108,7 @@ impl X264EncodeConfig {
             "--min-keyint".into(), self.gop.to_string(),
             "--no-open-gop".into(),
             "--slices".into(), "1".into(),
-            "--chroma-qp-offset".into(), "0".into(),
+            "--chroma-qp-offset".into(), self.chroma_qp_offset.to_string(),
             "--8x8dct".into(),
             "--cabac".into(),
             "--rc-lookahead".into(), self.rc_lookahead.to_string(),
@@ -353,6 +369,7 @@ mod tests {
             width: 1280, height: 64, fps: 24, gop: 48, level: "3.2".into(),
             preset: "medium".into(), crf: Some(18.0), bitrate_kbps: None,
             deblock_idc: 2, strict_vertical_bounds: true, rc_lookahead: 40,
+            chroma_qp_offset: 0,
         };
         let args = cfg.args(Path::new("/tmp/out.h264"));
         for need in ["--demuxer", "raw", "--input-csp", "i420", "--annexb", "--threads",
@@ -389,6 +406,7 @@ mod tests {
                 width: 1280, height: 64, fps: 24, gop: 48, level: "3.2".into(),
                 preset: preset.into(), crf: Some(18.0), bitrate_kbps: None,
                 deblock_idc: 2, strict_vertical_bounds: true, rc_lookahead: 0,
+                chroma_qp_offset: 0,
             };
             let args = cfg.args(Path::new("/tmp/mid.h264"));
             let pos = |needle: &str| args.iter().position(|a| a == needle)
@@ -419,6 +437,7 @@ mod tests {
             width: 1280, height: 64, fps: 24, gop: 48, level: "3.2".into(),
             preset: "veryfast".into(), crf: Some(18.0), bitrate_kbps: None,
             deblock_idc: 2, strict_vertical_bounds: true, rc_lookahead: 10,
+            chroma_qp_offset: 0,
         };
         let a2 = base.args(Path::new("/tmp/mid.h264"));
         assert!(a2.windows(2).any(|w| w == ["--deblock", "0:0"]));
@@ -428,5 +447,29 @@ mod tests {
         let a1 = c1.args(Path::new("/tmp/mid.h264"));
         assert!(a1.iter().any(|a| a == "--no-deblock"));
         assert!(!a1.iter().any(|a| a == "--deblock"));
+    }
+
+    #[test]
+    fn x264_preset_chroma_qp_adjust_matches_source_behavior() {
+        assert_eq!(x264_preset_chroma_qp_adjust("medium").unwrap(), -2);
+        assert_eq!(x264_preset_chroma_qp_adjust("faster").unwrap(), 0);
+        assert_eq!(x264_preset_chroma_qp_adjust("veryfast").unwrap(), 0);
+        assert_eq!(x264_preset_chroma_qp_adjust("superfast").unwrap(), 0);
+        assert!(x264_preset_chroma_qp_adjust("slow").is_err());
+    }
+
+    #[test]
+    fn x264_args_emit_compensated_chroma_qp_offset() {
+        let cfg = X264EncodeConfig {
+            width: 1280, height: 64, fps: 24, gop: 48, level: "3.2".into(),
+            preset: "faster".into(), crf: None, bitrate_kbps: Some(980),
+            deblock_idc: 2, strict_vertical_bounds: true, rc_lookahead: 10,
+            chroma_qp_offset: -2,
+        };
+        let args = cfg.args(Path::new("/tmp/mid.h264"));
+        assert!(args.windows(2).any(|w| w == ["--chroma-qp-offset", "-2"]));
+        let cfg2 = X264EncodeConfig { chroma_qp_offset: 0, ..cfg.clone() };
+        let args2 = cfg2.args(Path::new("/tmp/mid.h264"));
+        assert!(args2.windows(2).any(|w| w == ["--chroma-qp-offset", "0"]));
     }
 }

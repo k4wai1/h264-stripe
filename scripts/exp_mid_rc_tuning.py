@@ -958,6 +958,12 @@ def measure_case(bin_path, x264_bin, x264_sha, asset_dir, asset_info, noop_path,
         ok, err = decode_check(path)
         decode[label] = {"ok": ok, "stderr": err}
     decode_ok = all(v["ok"] for v in decode.values())
+    output_sha256 = {
+        "perf_live": sha256_file(perf_out),
+        "quality_notx": sha256_file(notx_out),
+        "validate_text": sha256_file(validate_out),
+        "noop": noop_info["sha256"],
+    }
 
     zones = compute_zones(noop_path, validate_out, w, h, stripe_y, stripe_h,
                           min(validate_frames, frame_count), out_dir)
@@ -1016,6 +1022,7 @@ def measure_case(bin_path, x264_bin, x264_sha, asset_dir, asset_info, noop_path,
             "ok": decode_ok,
             "checks": decode,
         },
+        "output_sha256": output_sha256,
         "zones": zones,
         "quality_mid_notx_vs_original": quality,
         "seams": seams,
@@ -1072,6 +1079,10 @@ def summary_row(metrics):
         "zones_zero_exact": zones["all_zero_exact"],
         "zones_checked": f"{sum(1 for z in zones['zones'].values() if z['zero_exact'])}/{len(ZONE_NAMES)}",
         "zones_frames": zones["frames_expected"],
+        "perf_live_sha256": metrics.get("output_sha256", {}).get("perf_live", ""),
+        "quality_notx_sha256": metrics.get("output_sha256", {}).get("quality_notx", ""),
+        "validate_text_sha256": metrics.get("output_sha256", {}).get("validate_text", ""),
+        "equivalence_group": "",
         "binary_sha256": metrics.get("binary_sha256", ""),
         "noop_sha256": metrics.get("noop_sha256", ""),
         "asset_source": c.get("asset_source", ""),
@@ -1081,7 +1092,8 @@ def summary_row(metrics):
 
 def render_table(rows):
     headers = [
-        "preset", "la", "estado", "wall_s", "fps", "encode_ms med/p95/max",
+        "preset", "la", "estado", "grupo", "sha256 perf/notx (12)",
+        "wall_s", "fps", "encode_ms med/p95/max",
         "CPU% med/max", "RSS x264/árbol MB", "PSS x264/árbol MB",
         "chunk_kbps min/max/σ", "PSNR mid", "SSIM mid",
         "seam top Δmax/mean", "seam bot Δmax/mean", "decode", "8 zonas 240f",
@@ -1097,10 +1109,14 @@ def render_table(rows):
             cells.append(f"ERROR: {err}" if err else "-")
             lines.append("| " + " | ".join(cells) + " |")
             continue
+        perf_sha = str(row.get("perf_live_sha256", ""))
+        notx_sha = str(row.get("quality_notx_sha256", ""))
         cells = [
             str(row["preset"]),
             str(row["lookahead"]),
             "OK",
+            str(row.get("equivalence_group", "")),
+            f"{perf_sha[:12]}/{notx_sha[:12]}",
             fmt(row["wall_s_median"], 3),
             fmt(row["fps_median"], 2),
             f"{fmt(row['encode_ms_median'], 1)}/{fmt(row['encode_ms_p95'], 1)}/{fmt(row['encode_ms_max'], 1)}",
@@ -1119,27 +1135,75 @@ def render_table(rows):
     return "\n".join(lines)
 
 
+def assign_equivalence_groups(rows):
+    """Agrupa variantes OK por (sha256 perf_live, sha256 quality_notx)."""
+    groups = {}
+    ordered = []
+    for row in rows:
+        if row.get("status") != "OK":
+            row["equivalence_group"] = ""
+            continue
+        key = (row.get("perf_live_sha256", ""), row.get("quality_notx_sha256", ""))
+        if key not in groups:
+            gid = f"G{len(groups) + 1}"
+            group = {
+                "group": gid,
+                "perf_live_sha256": key[0],
+                "quality_notx_sha256": key[1],
+                "members": [],
+            }
+            groups[key] = group
+            ordered.append(group)
+        row["equivalence_group"] = groups[key]["group"]
+        groups[key]["members"].append(f"{row['preset']}:la{row['lookahead']}")
+    return ordered
+
+
+def render_equivalence_section(groups):
+    lines = [
+        "| grupo | miembros | bitstream-idéntico | perf_live sha256 | quality_notx sha256 |",
+        "|---|---|---|---|---|",
+    ]
+    for g in groups:
+        same = "sí" if len(g["members"]) > 1 else "no (único)"
+        lines.append(
+            f"| {g['group']} | {', '.join(g['members'])} | {same} | "
+            f"`{g['perf_live_sha256']}` | `{g['quality_notx_sha256']}` |"
+        )
+    return "\n".join(lines)
+
+
 def write_summaries(out_dir, title, rows, sections):
     out_dir = Path(out_dir)
     md = [f"# {title}", ""]
+    all_groups = []
     for heading, section_rows, note in sections:
         md.append(f"## {heading}")
         if note:
             md.append("")
             md.append(note)
         md.append("")
+        groups = assign_equivalence_groups(section_rows)
+        all_groups.extend(groups)
         md.append(render_table(section_rows))
+        md.append("")
+        md.append(f"### Equivalencia de bitstream — {heading}")
+        md.append("")
+        md.append(render_equivalence_section(groups))
+        md.append("")
+        md.append("Las variantes del mismo grupo producen `perf_live.h264` y `quality_notx.h264` bitstream-idénticos: no elegir dos finalistas del mismo grupo ni repetir la fase de 120 s con ellas.")
         md.append("")
     md.append("## Notas de métricas")
     md.append("")
     md.append("- `encode_ms` y `chunk_kbps` proceden de `--telemetry` por chunk (48 frames); mediana/p95/máx sobre todos los chunks de todas las repeticiones.")
     md.append("- Salida de rendimiento y validación: modo aprobado real `--mode text --region 0,16,480,32 --text 'EN VIVO · #{chunk} · {time}' --text-bg transparent --dynamic-text --deblock-idc2`.")
     md.append("- Salida `notx` de calidad: pasada explícita `--mode text --text '' --text-bg transparent --deblock-idc2` sin `--dynamic-text`, con los mismos flags x264 estructurales (preset/lookahead/bitrate/deblock); no pinta texto.")
+    md.append("- Con `--no-mbtree` y sin VBV (ABR `--bitrate` sin maxrate/bufsize), x264 no usa `rc-lookahead` para el bitstream (no añade delay de lookahead ni análisis de keyframes/MB-tree); por eso lookaheads distintos del mismo preset pueden dar SHA-256 idénticos. La tabla de grupos lo verifica por variante.")
     md.append("- RSS/PSS de x264 y del árbol se muestrean simultáneamente cada 5 ms desde `/proc`; el JSON conserva el snapshot del pico de árbol y del pico de x264.")
     md.append("- PSNR/SSIM `mid sin texto` compara el crop mid de la salida `notx` frente a `mid.h264` original (primeros 240 frames).")
     md.append("- `seam top/bot Δ` es |(Y[y+1]-Y[y]) salida de aislamiento - (Y[y+1]-Y[y]) noop| en y=127/128 y y=191/192.")
     md.append("- Las 8 zonas Y/C se comparan contra `noop` con el filtro PSNR de ffmpeg; son equivalentes a `validate_iso.py` (guard/strict Y/C arriba/abajo, 240 frames) y `mse=0` equivale a `max_abs=0` exacto.")
-    md.append("- `metrics.json` registra SHA-256 del binario h264-stripe, del noop (y su procedencia/binario generador), del manifiesto del asset y de x264.")
+    md.append("- `metrics.json` registra SHA-256 del binario h264-stripe, del noop (y su procedencia/binario generador), del manifiesto del asset, de x264 y de `perf_live.h264`/`quality_notx.h264`/`validate_text.h264`.")
     md.append("- Crops comparativos y `metrics.json` de cada caso quedan en el directorio de salida indicado.")
     md_path = out_dir / "summary.md"
     md_path.write_text("\n".join(md) + "\n")
@@ -1250,6 +1314,11 @@ def cmd_final(args):
     finalists = [parse_spec(s) for s in args.finalist]
     if len(finalists) != 2:
         raise ExperimentError("final requiere exactamente dos --finalist preset:la (baseline + dos finalistas)")
+    if baseline in finalists or finalists[0] == finalists[1]:
+        raise ExperimentError(
+            "baseline y finalistas deben ser configuraciones distintas; "
+            "elija finalistas de grupos de bitstream distintos en summary.json del cribado"
+        )
     out_dir = (Path(args.out_dir) if args.out_dir else work_dir / "final" / time.strftime("run-%Y%m%d-%H%M%S")).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 

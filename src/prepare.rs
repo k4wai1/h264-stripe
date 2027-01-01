@@ -108,6 +108,7 @@ fn x264_config(opts: &PrepareOptions, width: u32, height: u32, level: &str) -> X
         deblock_idc: opts.deblock_idc,
         strict_vertical_bounds: opts.encoder.strict_vertical_bounds(),
         rc_lookahead: encoder::RC_LOOKAHEAD,
+        chroma_qp_offset: 0,
     }
 }
 
