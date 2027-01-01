@@ -4,9 +4,9 @@ use crate::bitstream::slice_header::{parse_slice_header, rewrite_slice, validate
 use crate::bitstream::sps::Sps;
 use crate::decoder::{self, DecoderBackend, PersistentDecoder, VideoFormat, DATA_FLAG_END_OF_CHUNK};
 use crate::encoder::{self, EncoderKind, X264EncodeConfig};
-use crate::flv::{extract_sps_pps_nals, video_dts_ms, FlvMuxer, FlvTagSink, FlvWriter};
+use crate::flv::{extract_sps_pps_nals, video_dts_ms, AudioSource, FlvMuxer, FlvTagSink, FlvWriter};
 use crate::manifest::{FrameIdx, Manifest};
-use crate::overlay::{paint_blink, paint_text_with, Region, TextBg};
+use crate::overlay::{paint_blink, paint_text_with, Rand10Gen, Region, TextBg};
 use crate::prepare::{extract_sps_pps, vcl_frame_spans};
 use crate::rtmp::{connect_tcp, is_rtmp_url, parse_rtmp_url, PacingReport, Pacer};
 use crate::Result;
@@ -64,6 +64,8 @@ pub struct SpliceOptions {
     pub mid_rc_lookahead: Option<u32>,
     pub decoder_bin: Option<PathBuf>,
     pub pacing: bool,
+    pub rand_seed: Option<u64>,
+    pub loop_audio: bool,
 }
 
 impl SpliceOptions {
@@ -79,6 +81,7 @@ impl SpliceOptions {
             loops: 1, dynamic_text: false, telemetry: false,
             mid_preset: None, mid_rc_lookahead: None, decoder_bin: None,
             pacing: true,
+            rand_seed: None, loop_audio: false,
         }
     }
 }
@@ -142,8 +145,16 @@ pub fn format_mmss(secs: u64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
-/// Expande `{chunk}` (1-based global), `{loop}` (1-based) y `{time}` (MM:SS).
-pub fn expand_text_template(template: &str, chunk: u64, loop_index: u64, time_secs: u64) -> String {
+/// Expande `{chunk}` (1-based global), `{loop}` (1-based), `{time}` (MM:SS) y
+/// `{rand10}` (si se proporciona la cadena ya generada). Si `rand10` es `None`,
+/// `{rand10}` se conserva literal para no romper el comportamiento histórico.
+pub fn expand_text_template_with_rand(
+    template: &str,
+    chunk: u64,
+    loop_index: u64,
+    time_secs: u64,
+    rand10: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
     while let Some(pos) = rest.find('{') {
@@ -158,6 +169,12 @@ pub fn expand_text_template(template: &str, chunk: u64, loop_index: u64, time_se
         } else if let Some(tail) = after.strip_prefix("{time}") {
             out.push_str(&format_mmss(time_secs));
             rest = tail;
+        } else if let Some(tail) = after.strip_prefix("{rand10}") {
+            match rand10 {
+                Some(r) => out.push_str(r),
+                None => out.push_str("{rand10}"),
+            }
+            rest = tail;
         } else {
             out.push('{');
             rest = &after[1..];
@@ -165,6 +182,35 @@ pub fn expand_text_template(template: &str, chunk: u64, loop_index: u64, time_se
     }
     out.push_str(rest);
     out
+}
+
+/// Expande `{chunk}` (1-based global), `{loop}` (1-based) y `{time}` (MM:SS).
+pub fn expand_text_template(template: &str, chunk: u64, loop_index: u64, time_secs: u64) -> String {
+    expand_text_template_with_rand(template, chunk, loop_index, time_secs, None)
+}
+
+/// Renderiza el texto de un chunk global de 2 s. `{rand10}` implica expansión
+/// por chunk aunque `dynamic_text` esté desactivado; con `--rand-seed` la
+/// secuencia es reproducible. Cada llamada (chunk global, incluidos loops)
+/// consume una cadena nueva de 10 caracteres A-Z0-9.
+pub fn render_chunk_text(
+    template: &str,
+    dynamic_text: bool,
+    chunk: u64,
+    loop_index: u64,
+    time_secs: u64,
+    rng: &mut Rand10Gen,
+) -> String {
+    let has_rand = template.contains("{rand10}");
+    if !dynamic_text && !has_rand {
+        return template.to_string();
+    }
+    if has_rand {
+        let r = rng.next_rand10();
+        expand_text_template_with_rand(template, chunk, loop_index, time_secs, Some(&r))
+    } else {
+        expand_text_template_with_rand(template, chunk, loop_index, time_secs, None)
+    }
 }
 
 fn level_number(level: &str) -> Result<u32> {
@@ -582,6 +628,8 @@ fn validate_rust_flv_options(opts: &SpliceOptions) -> Result<()> {
         if !audio.is_file() {
             return Err("--mux-audio: falta audio.aac".into());
         }
+    } else if opts.loop_audio {
+        return Err("--loop-audio requiere --audio <archivo.aac> o --mux-audio".into());
     }
     Ok(())
 }
@@ -836,6 +884,11 @@ fn streaming_splice(
     } else { None };
     let frame_size = width * height * 3 / 2;
     let template = opts.text.clone().unwrap_or_else(|| "h264-stripe".into());
+    let template_has_rand = template.contains("{rand10}");
+    let mut rand_rng = match opts.rand_seed {
+        Some(seed) => Rand10Gen::new(seed),
+        None => Rand10Gen::from_clock_and_pid(),
+    };
     let mid_path = opts.asset_dir.join(&mid_info.file);
 
     let rust_flv = opts.mux_engine == MuxEngine::Rust;
@@ -846,7 +899,7 @@ fn streaming_splice(
         let audio_path = opts.audio_path.clone().or_else(|| {
             if opts.mux_audio { Some(opts.asset_dir.join("audio.aac")) } else { None }
         });
-        let audio_reader: Option<Box<dyn Read>> = match audio_path {
+        let audio_reader: Option<Box<dyn AudioSource>> = match audio_path {
             Some(path) => {
                 let f = fs::File::open(&path).map_err(|e| format!("audio {}: {e}", path.display()))?;
                 Some(Box::new(std::io::BufReader::new(f)))
@@ -868,7 +921,7 @@ fn streaming_splice(
             let file = fs::File::create(p).map_err(|e| format!("creando {}: {e}", p.display()))?;
             Box::new(FlvWriter::new(Box::new(file) as Box<dyn Write>))
         };
-        let muxer = FlvMuxer::with_sink(
+        let muxer = FlvMuxer::with_sink_loop_audio(
             out_sink,
             unified_sps.clone(),
             unified_pps.clone(),
@@ -876,6 +929,7 @@ fn streaming_splice(
             pps_nal,
             m.fps,
             audio_reader,
+            opts.loop_audio,
         )?;
         flv_muxer = Some(muxer);
     } else if opts.out == "-" {
@@ -972,9 +1026,16 @@ fn streaming_splice(
                     frames_read_loop += chunk_frames;
                     dec_rss_kb = crate::encoder::proc_rss_kb(dec_child.id());
                 }
-                let text = if opts.dynamic_text {
+                let text = if opts.dynamic_text || template_has_rand {
                     let time_secs = (global_chunk_index * chunk_frames as u64) / m.fps.max(1) as u64;
-                    expand_text_template(&template, global_chunk_index + 1, loop_idx + 1, time_secs)
+                    render_chunk_text(
+                        &template,
+                        opts.dynamic_text,
+                        global_chunk_index + 1,
+                        loop_idx + 1,
+                        time_secs,
+                        &mut rand_rng,
+                    )
                 } else {
                     template.clone()
                 };
@@ -1144,6 +1205,9 @@ fn streaming_splice(
 }
 
 pub fn splice(opts: &SpliceOptions) -> Result<()> {
+    if opts.loop_audio && opts.mux_engine != MuxEngine::Rust {
+        return Err("--loop-audio solo es compatible con --mux-engine rust".into());
+    }
     if let Some(p) = opts.mid_preset.as_deref() {
         encoder::validate_mid_preset(p)?;
     }
@@ -1170,7 +1234,8 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
     let decoder_backend = decoder::backend_for_path(&decoder_bin);
     let uni_data = fs::read(opts.asset_dir.join("sps_pps.h264")).map_err(|e| format!("sps_pps.h264: {e}"))?;
     let (unified_sps, unified_pps) = extract_sps_pps(&uni_data)?;
-    if opts.mux_engine == MuxEngine::Rust || opts.out == "-" || opts.loops > 1 || opts.dynamic_text || opts.telemetry {
+    let text_has_rand = opts.text.as_deref().map_or(false, |t| t.contains("{rand10}"));
+    if opts.mux_engine == MuxEngine::Rust || opts.out == "-" || opts.loops > 1 || opts.dynamic_text || text_has_rand || opts.telemetry {
         return streaming_splice(
             opts, &m, &unified_sps, &unified_pps, &uni_data, effective_encoder,
             x264_bin.as_deref(), &decoder_bin, decoder_backend,
@@ -1317,8 +1382,86 @@ mod tests {
     #[test]
     fn dynamic_text_template_leaves_unknown_braces() {
         assert_eq!(expand_text_template("A {foo} {chunk}", 3, 1, 4), "A {foo} 3");
+        assert_eq!(
+            expand_text_template("A {rand10} {foo} {chunk}", 3, 1, 4),
+            "A {rand10} {foo} 3"
+        );
+        assert_eq!(
+            expand_text_template_with_rand("A {rand10} {chunk}", 3, 1, 4, Some("ABC1234567")),
+            "A ABC1234567 3"
+        );
         assert_eq!(format_mmss(0), "00:00");
         assert_eq!(format_mmss(125), "02:05");
+    }
+
+    #[test]
+    fn rand10_expands_new_value_each_chunk_and_loop_without_dynamic_text() {
+        let mut rng = Rand10Gen::new(42);
+        let mut seen = Vec::new();
+        for loop_idx in 1..=2u64 {
+            for chunk_in_loop in 1..=3u64 {
+                let global_chunk = (loop_idx - 1) * 3 + chunk_in_loop;
+                let text = render_chunk_text(
+                    "L{loop} C{chunk} {rand10}",
+                    false, // {rand10} implica expansión por chunk aunque no haya --dynamic-text
+                    global_chunk,
+                    loop_idx,
+                    (global_chunk - 1) * 2,
+                    &mut rng,
+                );
+                seen.push(text);
+            }
+        }
+        let mut ref_rng = Rand10Gen::new(42);
+        let mut i = 0usize;
+        for loop_idx in 1..=2u64 {
+            for _chunk_in_loop in 1..=3u64 {
+                let global_chunk = i as u64 + 1;
+                let expected = format!(
+                    "L{loop_idx} C{global_chunk} {}",
+                    ref_rng.next_rand10()
+                );
+                assert_eq!(seen[i], expected);
+                i += 1;
+            }
+        }
+        assert_eq!(i, seen.len());
+        // Cada chunk global (incluidos los de la segunda vuelta) tiene una cadena nueva.
+        assert_eq!(seen[0], "L1 C1 BTSA8GB6BC");
+        assert_eq!(seen[1], "L1 C2 98OTICFJPA");
+        assert_eq!(seen[3], "L2 C4 ZWFWBH3F22");
+        assert_ne!(seen[0], seen[3]);
+        for i in 0..seen.len() {
+            for j in i + 1..seen.len() {
+                assert_ne!(seen[i], seen[j], "cadena repetida entre chunks {i} y {j}");
+            }
+        }
+
+        // Sin {rand10} y sin dynamic_text no se toca el texto ni se consume RNG.
+        let mut rng2 = Rand10Gen::new(42);
+        assert_eq!(
+            render_chunk_text("L{loop} C{chunk}", false, 1, 1, 0, &mut rng2),
+            "L{loop} C{chunk}"
+        );
+        assert_eq!(
+            render_chunk_text("C{chunk} {time}", true, 2, 1, 65, &mut rng2),
+            "C2 01:05"
+        );
+        assert_eq!(rng2.next_rand10(), "BTSA8GB6BC");
+    }
+
+    #[test]
+    fn loop_audio_is_rejected_outside_rust_muxer_and_without_audio() {
+        let mut o = SpliceOptions::noop("/tmp/noexiste", "/tmp/out.flv");
+        o.loop_audio = true;
+        let err = splice(&o).unwrap_err();
+        assert!(err.contains("--loop-audio") && err.contains("--mux-engine rust"), "{err}");
+
+        let mut r = SpliceOptions::noop("/tmp/noexiste", "/tmp/out.flv");
+        r.mux_engine = MuxEngine::Rust;
+        r.loop_audio = true;
+        let err = validate_rust_flv_options(&r).unwrap_err();
+        assert!(err.contains("--loop-audio") && err.contains("--audio"), "{err}");
     }
 
     fn sample_manifest() -> Manifest {
@@ -1519,6 +1662,8 @@ mod tests {
         assert_eq!(opts.mux_engine, MuxEngine::Ffmpeg);
         assert_eq!(opts.mux_engine.as_str(), "ffmpeg");
         assert!(opts.pacing);
+        assert_eq!(opts.rand_seed, None);
+        assert!(!opts.loop_audio);
         assert_eq!(MuxEngine::parse("ffmpeg").unwrap(), MuxEngine::Ffmpeg);
         assert_eq!(MuxEngine::parse("rust").unwrap(), MuxEngine::Rust);
         assert!(MuxEngine::parse("otro").is_err());

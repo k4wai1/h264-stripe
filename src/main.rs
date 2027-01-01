@@ -7,7 +7,7 @@ use h264_stripe::Result;
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> --stripe-y <px> --stripe-h <px> [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--decoder-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--audio <archivo.aac>] [--mux-engine ffmpeg|rust] [--mux-format flv|mp4|ts] [--no-deblock|--deblock-idc2] [--mid-preset medium|faster|veryfast|superfast] [--mid-rc-lookahead N] [--chunk-frames N] [--loop N] [--dynamic-text] [--telemetry] [--no-pacing]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]");
+    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> --stripe-y <px> --stripe-h <px> [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--decoder-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--audio <archivo.aac>] [--mux-engine ffmpeg|rust] [--mux-format flv|mp4|ts] [--no-deblock|--deblock-idc2] [--mid-preset medium|faster|veryfast|superfast] [--mid-rc-lookahead N] [--chunk-frames N] [--loop N] [--dynamic-text] [--rand-seed <u64>] [--loop-audio] [--telemetry] [--no-pacing]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]\n\nOpciones de splice destacadas:\n  --rand-seed <u64>  Semilla reproducible de {{rand10}} (A-Z0-9, 10 chars; sin seed usa reloj+PID).\n                     {{rand10}} se expande por cada chunk global de 2 s (también en cada --loop)\n                     aunque no se pase --dynamic-text.\n  --loop-audio       Solo con --mux-engine rust: al EOF de ADTS rebobina el mismo archivo y\n                     valida que la AudioSpecificConfig coincida; no reemite AACPacketType=0.\n                     Granularidad 44.1 kHz: 431 tramas*1024/44100 ≈10.0078 s por cada 10 s.");
 }
 
 fn need<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
@@ -112,6 +112,8 @@ fn cmd_splice(args: &[String]) -> Result<()> {
                 opts.loops=v;
             }
             "--dynamic-text" => opts.dynamic_text=true,
+            "--rand-seed" => opts.rand_seed=Some(need(args,&mut i,"--rand-seed")?.parse::<u64>().map_err(|_| "--rand-seed inválido (u64)")?),
+            "--loop-audio" => opts.loop_audio=true,
             "--telemetry" => opts.telemetry=true,
             "--no-pacing" => opts.pacing=false,
             "--chunk-frames" => opts.chunk_frames=need(args,&mut i,"--chunk-frames")?.parse::<u32>().map_err(|_| "chunk-frames inválido")?,

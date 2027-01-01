@@ -1,5 +1,60 @@
 use crate::font8x16::{FIRST_CHAR, GLYPH_COUNT, GLYPH_H, GLYPH_W, GLYPHS};
 use crate::Result;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const RAND10_LEN: usize = 10;
+/// Alfabeto de `{rand10}`: solo mayúsculas A-Z y dígitos 0-9 (36 símbolos,
+/// todos presentes en `font8x16.rs`).
+pub const RAND10_ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// Generador determinista splitmix64 propio (sin dependencias externas).
+#[derive(Debug, Clone)]
+pub struct Rand10Gen {
+    state: u64,
+}
+
+impl Rand10Gen {
+    pub fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    /// Semilla no reproducible a partir de reloj (nanosegundos Unix) y PID.
+    pub fn from_clock_and_pid() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let mixed = mix64(nanos ^ pid.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pid << 32));
+        Self::new(mixed)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        mix64(self.state)
+    }
+
+    /// Devuelve una cadena nueva de exactamente 10 caracteres del alfabeto
+    /// `A-Z0-9`, usando rechazo para evitar sesgo de módulo.
+    pub fn next_rand10(&mut self) -> String {
+        let n = RAND10_ALPHABET.len() as u64;
+        let threshold = 0u64.wrapping_sub(n) % n;
+        let mut out = String::with_capacity(RAND10_LEN);
+        while out.len() < RAND10_LEN {
+            let v = self.next_u64();
+            if v >= threshold {
+                out.push(RAND10_ALPHABET[(v % n) as usize] as char);
+            }
+        }
+        out
+    }
+}
+
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
@@ -435,5 +490,62 @@ mod tests {
     #[test]
     fn middle_dot_glyph_is_supported() {
         assert_eq!(glyph_for('·')[7], 0x18);
+    }
+
+    fn assert_rand10_shape(s: &str) {
+        assert_eq!(s.len(), RAND10_LEN, "longitud incorrecta: {s}");
+        for ch in s.chars() {
+            assert!(
+                ch.is_ascii_uppercase() || ch.is_ascii_digit(),
+                "carácter fuera de A-Z0-9: {ch:?} en {s}"
+            );
+        }
+    }
+
+    #[test]
+    fn rand10_length_and_alphabet_are_exact() {
+        let mut g = Rand10Gen::new(0xDEAD_BEEF);
+        for _ in 0..64 {
+            assert_rand10_shape(&g.next_rand10());
+        }
+        // Verifica que el alfabeto coincide exactamente con A-Z0-9.
+        assert_eq!(RAND10_ALPHABET.len(), 36);
+        for (i, b) in RAND10_ALPHABET.iter().enumerate() {
+            let expected = if i < 26 { b'A' + i as u8 } else { b'0' + (i - 26) as u8 };
+            assert_eq!(*b, expected);
+        }
+    }
+
+    #[test]
+    fn rand10_same_seed_same_sequence_and_known_values() {
+        let mut a = Rand10Gen::new(42);
+        let seq: Vec<String> = (0..4).map(|_| a.next_rand10()).collect();
+        assert_eq!(
+            seq,
+            vec!["BTSA8GB6BC", "98OTICFJPA", "YN7BUJBTHD", "ZWFWBH3F22"]
+        );
+        // Misma seed: misma secuencia consecutiva desde el inicio.
+        let mut b = Rand10Gen::new(42);
+        for expected in &seq {
+            assert_eq!(&b.next_rand10(), expected);
+        }
+        // Secuencias consecutivas para una seed fija (valores exactos).
+        let mut c = Rand10Gen::new(0);
+        assert_eq!(c.next_rand10(), "HATQ54FI9C");
+        assert_eq!(c.next_rand10(), "BK1P3HVOMQ");
+        assert_eq!(c.next_rand10(), "P7GEVL6E88");
+        assert_eq!(c.next_rand10(), "53Y7T5X7L7");
+    }
+
+    #[test]
+    fn rand10_different_seed_produces_different_sequence() {
+        let mut a = Rand10Gen::new(1);
+        let mut b = Rand10Gen::new(2);
+        let seq_a: Vec<String> = (0..4).map(|_| a.next_rand10()).collect();
+        let seq_b: Vec<String> = (0..4).map(|_| b.next_rand10()).collect();
+        assert_ne!(seq_a, seq_b);
+        assert_ne!(seq_a[0], seq_b[0]);
+        // Determinista (no probabilístico): valores exactos para seed 1.
+        assert_eq!(seq_a, vec!["FH4LV6JVAK", "78UKEX13CA", "KM7615NLTO", "QSB6PU3VUQ"]);
     }
 }

@@ -3,7 +3,7 @@ use crate::bitstream::pps::Pps;
 use crate::bitstream::slice_header::parse_slice_header;
 use crate::bitstream::sps::Sps;
 use crate::Result;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub const FLV_HEADER_LEN: usize = 9;
 pub const FLV_TAG_HEADER_LEN: usize = 11;
@@ -317,6 +317,11 @@ pub struct AdtsFrame {
     pub payload: Vec<u8>,
 }
 
+/// Fuente de audio rebobinable mínima (archivo o cursor en memoria), sin
+/// dependencias externas ni `unsafe`.
+pub trait AudioSource: Read + Seek {}
+impl<T: Read + Seek> AudioSource for T {}
+
 pub struct AdtsReader<R: Read> {
     reader: R,
     config: Option<AdtsConfig>,
@@ -380,6 +385,19 @@ impl<R: Read> AdtsReader<R> {
         }
         self.frames_read += 1;
         Ok(Some(AdtsFrame { config: parsed.config, payload }))
+    }
+}
+
+impl<R: Read + Seek> AdtsReader<R> {
+    /// Rebobina al inicio del mismo archivo/flujo. Limpia la configuración
+    /// cacheada para que el siguiente `next_frame` la relea y el llamador pueda
+    /// validar que el AudioSpecificConfig coincide con el inicial.
+    pub fn rewind(&mut self) -> Result<()> {
+        self.reader
+            .seek(SeekFrom::Start(0))
+            .map_err(|e| format!("ADTS seek al inicio: {e}"))?;
+        self.config = None;
+        Ok(())
     }
 }
 
@@ -595,23 +613,45 @@ pub struct FlvMuxer<S: FlvTagSink> {
     sps: Sps,
     pps: Pps,
     fps: u32,
-    audio: Option<AdtsReader<Box<dyn Read>>>,
+    audio: Option<AdtsReader<Box<dyn AudioSource>>>,
     audio_config: Option<AdtsConfig>,
     pending_audio: Option<AdtsFrame>,
     next_audio_frame_idx: u64,
+    /// Opt-in `--loop-audio` (solo muxer rust). Al llegar al EOF ADTS se hace
+    /// seek al inicio del mismo archivo, se valida la ASC y se continúa con
+    /// `next_audio_frame_idx` global. Granularidad típica 44.1 kHz:
+    /// 431 tramas * 1024 / 44100 ≈ 10.0078 s de audio por cada 10 s de vídeo.
+    loop_audio: bool,
+    audio_rewinds: u64,
     video_frames_written: u64,
     last_timestamp_ms: Option<u64>,
 }
 
 impl<S: FlvTagSink> FlvMuxer<S> {
     pub fn with_sink(
+        sink: S,
+        sps: Sps,
+        pps: Pps,
+        sps_nal: Vec<u8>,
+        pps_nal: Vec<u8>,
+        fps: u32,
+        audio_reader: Option<Box<dyn AudioSource>>,
+    ) -> Result<Self> {
+        Self::with_sink_loop_audio(
+            sink, sps, pps, sps_nal, pps_nal, fps, audio_reader, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_sink_loop_audio(
         mut sink: S,
         sps: Sps,
         pps: Pps,
         sps_nal: Vec<u8>,
         pps_nal: Vec<u8>,
         fps: u32,
-        audio_reader: Option<Box<dyn Read>>,
+        audio_reader: Option<Box<dyn AudioSource>>,
+        loop_audio: bool,
     ) -> Result<Self> {
         if fps == 0 {
             return Err("FLV: fps=0 no válido".into());
@@ -628,6 +668,8 @@ impl<S: FlvTagSink> FlvMuxer<S> {
             audio_config: None,
             pending_audio: None,
             next_audio_frame_idx: 0,
+            loop_audio,
+            audio_rewinds: 0,
             video_frames_written: 0,
             last_timestamp_ms: None,
         };
@@ -656,6 +698,10 @@ impl<S: FlvTagSink> FlvMuxer<S> {
         self.video_frames_written
     }
 
+    pub fn audio_rewinds(&self) -> u64 {
+        self.audio_rewinds
+    }
+
     pub fn control_stats(&self) -> (u64, u64, u64) {
         self.sink.control_stats()
     }
@@ -677,6 +723,38 @@ impl<S: FlvTagSink> FlvMuxer<S> {
         Ok(())
     }
 
+    /// Lee la siguiente trama ADTS; con `loop_audio` activo, al EOF rebobina
+    /// el mismo flujo al inicio y valida que la ASC siga siendo la inicial.
+    fn next_audio_frame(&mut self) -> Result<Option<AdtsFrame>> {
+        let expected_cfg = self.audio_config;
+        let loop_audio = self.loop_audio;
+        let reader = match self.audio.as_mut() {
+            Some(r) => r,
+            None => return Ok(None),
+        };
+        if let Some(frame) = reader.next_frame()? {
+            return Ok(Some(frame));
+        }
+        if !loop_audio {
+            return Ok(None);
+        }
+        let expected = expected_cfg.ok_or("FLV: configuración de audio ausente al rebobinar")?;
+        reader.rewind()?;
+        let frame = reader
+            .next_frame()?
+            .ok_or("FLV: archivo ADTS vacío al rebobinar")?;
+        let expected_asc = expected.audio_specific_config();
+        let got_asc = frame.config.audio_specific_config();
+        if got_asc != expected_asc {
+            return Err(format!(
+                "ADTS: AudioSpecificConfig cambió al rebobinar: {:02x?} != {:02x?}",
+                got_asc, expected_asc
+            ));
+        }
+        self.audio_rewinds += 1;
+        Ok(Some(frame))
+    }
+
     fn flush_audio_before(&mut self, limit_ms: u64) -> Result<()> {
         while let Some(frame) = self.pending_audio.take() {
             let cfg = self.audio_config.ok_or("FLV: configuración de audio ausente")?;
@@ -688,10 +766,7 @@ impl<S: FlvTagSink> FlvMuxer<S> {
             let data = build_aac_raw_tag(&cfg, &frame.payload)?;
             self.write_tag_checked(FLV_TAG_AUDIO, dts, &data)?;
             self.next_audio_frame_idx += 1;
-            let next = match self.audio.as_mut() {
-                Some(reader) => reader.next_frame()?,
-                None => None,
-            };
+            let next = self.next_audio_frame()?;
             self.pending_audio = next;
         }
         Ok(())
@@ -740,7 +815,7 @@ impl<W: Write> FlvMuxer<FlvWriter<W>> {
         sps_nal: Vec<u8>,
         pps_nal: Vec<u8>,
         fps: u32,
-        audio_reader: Option<Box<dyn Read>>,
+        audio_reader: Option<Box<dyn AudioSource>>,
     ) -> Result<Self> {
         Self::with_sink(
             FlvWriter::new(out),
@@ -750,6 +825,29 @@ impl<W: Write> FlvMuxer<FlvWriter<W>> {
             pps_nal,
             fps,
             audio_reader,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_loop_audio(
+        out: W,
+        sps: Sps,
+        pps: Pps,
+        sps_nal: Vec<u8>,
+        pps_nal: Vec<u8>,
+        fps: u32,
+        audio_reader: Option<Box<dyn AudioSource>>,
+        loop_audio: bool,
+    ) -> Result<Self> {
+        Self::with_sink_loop_audio(
+            FlvWriter::new(out),
+            sps,
+            pps,
+            sps_nal,
+            pps_nal,
+            fps,
+            audio_reader,
+            loop_audio,
         )
     }
 
@@ -1319,5 +1417,191 @@ mod tests {
         .unwrap();
         let err = mux2.write_video_chunk(&bad_annex, 0, 1).unwrap_err();
         assert!(err.contains("SPS"), "{err}");
+    }
+
+    fn make_annex_video(sps_nal: &[u8], pps_nal: &[u8], frames: usize) -> Vec<u8> {
+        let mut annex = Vec::new();
+        for nal in [sps_nal, pps_nal] {
+            annex.extend_from_slice(&[0, 0, 0, 1]);
+            annex.extend_from_slice(nal);
+        }
+        for i in 0..frames {
+            let nal = if i == 0 {
+                make_slice_nal(true, 0, 0, 0, 0, &[0xAA])
+            } else {
+                make_slice_nal(false, 0, i as u32, 0, i as u32, &[0xBB])
+            };
+            annex.extend_from_slice(&[0, 0, 0, 1]);
+            annex.extend_from_slice(&nal);
+        }
+        annex
+    }
+
+    fn audio_tag_summary(tags: &[ParsedTag]) -> (usize, Vec<(u32, Vec<u8>)>) {
+        let mut seq_headers = 0usize;
+        let mut raw = Vec::new();
+        for t in tags {
+            if t.tag_type != FLV_TAG_AUDIO {
+                continue;
+            }
+            if t.data[1] == 0 {
+                seq_headers += 1;
+            } else {
+                assert_eq!(t.data[1], 1);
+                raw.push((t.timestamp, t.data[2..].to_vec()));
+            }
+        }
+        (seq_headers, raw)
+    }
+
+    #[test]
+    fn flv_muxer_loop_audio_multiple_rewinds_single_seq_header_strict_dts() {
+        let sps_nal = make_sps_nal(100, 31, 80, 45, 0);
+        let pps_nal = make_pps_nal(0);
+        let sps = Sps::parse_nal(&sps_nal).unwrap();
+        let pps = Pps::parse_nal(&pps_nal, &sps).unwrap();
+        let annex = make_annex_video(&sps_nal, &pps_nal, 10);
+        let mut audio_bytes = Vec::new();
+        for b in [0x31u8, 0x32, 0x33] {
+            audio_bytes.extend_from_slice(&make_adts_frame(1, 4, 2, true, &[b, b]));
+        }
+        let mut mux = FlvMuxer::new_loop_audio(
+            Cursor::new(Vec::new()),
+            sps,
+            pps,
+            sps_nal,
+            pps_nal,
+            24,
+            Some(Box::new(Cursor::new(audio_bytes))),
+            true,
+        )
+        .unwrap();
+        mux.write_video_chunk(&annex, 0, 10).unwrap();
+        let duration = video_dts_ms(10, 24).unwrap();
+        mux.finish(duration).unwrap();
+        assert!(mux.audio_rewinds() >= 2, "debe haber varios EOF/rebobinados");
+        let bytes = mux.into_writer().into_inner();
+        let (flags, tags) = parse_flv(&bytes);
+        assert_eq!(flags, 0x05);
+        let (seq_headers, raw) = audio_tag_summary(&tags);
+        assert_eq!(seq_headers, 1, "un único AACSequenceHeader (AACPacketType=0)");
+        assert_eq!(raw.len(), 18, "431 tramas/10s: aquí 3 tramas repetidas hasta <416ms");
+        let mut last_ts = None;
+        for (i, (ts, payload)) in raw.iter().enumerate() {
+            let expected_ts = audio_dts_ms(i as u64, 44100).unwrap() as u32;
+            assert_eq!(*ts, expected_ts, "DTS global monótono en trama {i}");
+            if let Some(prev) = last_ts {
+                assert!(*ts > prev, "DTS de audio estrictamente creciente en trama {i}");
+            }
+            last_ts = Some(*ts);
+            let expected_b = [0x31u8, 0x32, 0x33][i % 3];
+            assert_eq!(payload, &[expected_b, expected_b], "payload continúa entre loops");
+        }
+        // El límite de no emitir audio con DTS inicial >= duración se conserva.
+        let next_dts = audio_dts_ms(raw.len() as u64, 44100).unwrap();
+        assert!(next_dts >= duration as u64);
+    }
+
+    struct SwitchAfterSeek {
+        first: Vec<u8>,
+        second: Vec<u8>,
+        pos: usize,
+        use_second: bool,
+    }
+
+    impl Read for SwitchAfterSeek {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let data = if self.use_second { &self.second } else { &self.first };
+            if self.pos >= data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(data.len() - self.pos);
+            buf[..n].copy_from_slice(&data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for SwitchAfterSeek {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            match from {
+                SeekFrom::Start(0) => {
+                    self.pos = 0;
+                    self.use_second = true;
+                    Ok(0)
+                }
+                SeekFrom::Start(n) => {
+                    self.pos = n as usize;
+                    Ok(n)
+                }
+                _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "seek no soportado")),
+            }
+        }
+    }
+
+    #[test]
+    fn flv_muxer_loop_audio_rejects_asc_change_on_rewind() {
+        let sps_nal = make_sps_nal(100, 31, 80, 45, 0);
+        let pps_nal = make_pps_nal(0);
+        let sps = Sps::parse_nal(&sps_nal).unwrap();
+        let pps = Pps::parse_nal(&pps_nal, &sps).unwrap();
+        let annex = make_annex_video(&sps_nal, &pps_nal, 10);
+        let mut first = Vec::new();
+        for b in [0x11u8, 0x12] {
+            first.extend_from_slice(&make_adts_frame(1, 4, 2, true, &[b]));
+        }
+        let mut second = Vec::new();
+        for b in [0x21u8, 0x22] {
+            second.extend_from_slice(&make_adts_frame(1, 4, 1, true, &[b]));
+        }
+        let source = SwitchAfterSeek { first, second, pos: 0, use_second: false };
+        let mut mux = FlvMuxer::new_loop_audio(
+            Cursor::new(Vec::new()),
+            sps,
+            pps,
+            sps_nal,
+            pps_nal,
+            24,
+            Some(Box::new(source)),
+            true,
+        )
+        .unwrap();
+        let err = mux.write_video_chunk(&annex, 0, 10).unwrap_err();
+        assert!(err.contains("AudioSpecificConfig"), "{err}");
+        assert!(err.contains("rebobinar"), "{err}");
+    }
+
+    #[test]
+    fn flv_muxer_without_loop_audio_stops_at_eof_unchanged() {
+        let sps_nal = make_sps_nal(100, 31, 80, 45, 0);
+        let pps_nal = make_pps_nal(0);
+        let sps = Sps::parse_nal(&sps_nal).unwrap();
+        let pps = Pps::parse_nal(&pps_nal, &sps).unwrap();
+        let annex = make_annex_video(&sps_nal, &pps_nal, 10);
+        let mut audio_bytes = Vec::new();
+        for b in [0x41u8, 0x42] {
+            audio_bytes.extend_from_slice(&make_adts_frame(1, 4, 2, true, &[b]));
+        }
+        let mut mux = FlvMuxer::new(
+            Cursor::new(Vec::new()),
+            sps,
+            pps,
+            sps_nal,
+            pps_nal,
+            24,
+            Some(Box::new(Cursor::new(audio_bytes))),
+        )
+        .unwrap();
+        mux.write_video_chunk(&annex, 0, 10).unwrap();
+        let duration = video_dts_ms(10, 24).unwrap();
+        mux.finish(duration).unwrap();
+        assert_eq!(mux.audio_rewinds(), 0);
+        let bytes = mux.into_writer().into_inner();
+        let (_, tags) = parse_flv(&bytes);
+        let (seq_headers, raw) = audio_tag_summary(&tags);
+        assert_eq!(seq_headers, 1);
+        assert_eq!(raw.len(), 2, "sin loop-audio no se repite el archivo");
+        assert_eq!(raw[0].0, 0);
+        assert_eq!(raw[1].0, 23);
     }
 }
