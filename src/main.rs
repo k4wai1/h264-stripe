@@ -7,7 +7,7 @@ use h264_stripe::Result;
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> --stripe-y <px> --stripe-h <px> [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--no-deblock|--deblock-idc2] [--chunk-frames N] [--loop N] [--dynamic-text] [--telemetry]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]");
+    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> --stripe-y <px> --stripe-h <px> [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--decoder-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--no-deblock|--deblock-idc2] [--chunk-frames N] [--loop N] [--dynamic-text] [--telemetry]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]");
 }
 
 fn need<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
@@ -116,6 +116,7 @@ fn cmd_splice(args: &[String]) -> Result<()> {
             "--keep-intermediate" => opts.keep_intermediate=true,
             "--encoder" => opts.encoder=Some(EncoderKind::parse(need(args,&mut i,"--encoder")?)?),
             "--x264-bin" => opts.x264_bin=Some(PathBuf::from(need(args,&mut i,"--x264-bin")?)),
+            "--decoder-bin" => opts.decoder_bin=Some(PathBuf::from(need(args,&mut i,"--decoder-bin")?)),
             "--overlay-file" | "--edit" => { let _=need(args,&mut i,"opción")?; }
             "-h" | "--help" => { usage(); return Ok(()); }
             other => return Err(format!("splice: opción desconocida {other}")),

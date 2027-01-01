@@ -2,6 +2,7 @@ use crate::bitstream::annex_b::parse_annex_b;
 use crate::bitstream::pps::Pps;
 use crate::bitstream::slice_header::{parse_slice_header, rewrite_slice, validate_pps_compatible, validate_sps_compatible, RewriteParams};
 use crate::bitstream::sps::Sps;
+use crate::decoder::{self, DecoderBackend, PersistentDecoder, VideoFormat, DATA_FLAG_END_OF_CHUNK};
 use crate::encoder::{self, EncoderKind, X264EncodeConfig};
 use crate::manifest::{FrameIdx, Manifest};
 use crate::overlay::{paint_blink, paint_text_with, Region, TextBg};
@@ -36,6 +37,7 @@ pub struct SpliceOptions {
     pub loops: u32,
     pub dynamic_text: bool,
     pub telemetry: bool,
+    pub decoder_bin: Option<PathBuf>,
 }
 
 impl SpliceOptions {
@@ -47,7 +49,7 @@ impl SpliceOptions {
             chunk_frames: 48, keep_intermediate: false,
             encoder: None, x264_bin: None,
             text_bg: TextBg::Opaque, text_outline: false,
-            loops: 1, dynamic_text: false, telemetry: false,
+            loops: 1, dynamic_text: false, telemetry: false, decoder_bin: None,
         }
     }
 }
@@ -147,7 +149,146 @@ struct MidChunk {
     spans: Vec<(usize, usize, bool)>,
 }
 
-fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind: EncoderKind, x264_bin: Option<&Path>) -> Result<(Vec<u8>, Sps, Pps)> {
+/// Fuente de chunks raw de `mid` usando el decodificador persistente HSD1.
+/// Reutiliza el proceso entre chunks y loops mientras la geometría/formato no
+/// cambie; `finish_loop` hace FLUSH entre loops y `close` cierra el proceso.
+struct PersistentMidChunks {
+    dec: PersistentDecoder,
+    data: Vec<u8>,
+    frames: Vec<FrameIdx>,
+    header_len: usize,
+    format: VideoFormat,
+    chunk_frames: usize,
+    next_frame: usize,
+    chunk_buf: Vec<u8>,
+}
+
+impl PersistentMidChunks {
+    fn new(
+        mid_path: &Path,
+        format: VideoFormat,
+        m: &Manifest,
+        chunk_frames: usize,
+        decoder_bin: &Path,
+    ) -> Result<Self> {
+        if chunk_frames == 0 {
+            return Err("chunk_frames debe ser > 0".into());
+        }
+        let data = fs::read(mid_path).map_err(|e| format!("{}: {e}", mid_path.display()))?;
+        let frames = m.frames_for_stripe("mid")?;
+        if frames.is_empty() {
+            return Err("manifest sin frames para mid".into());
+        }
+        let header_len = frames[0].offset as usize;
+        if header_len > data.len() {
+            return Err("manifest mid: offset inicial fuera de mid.h264".into());
+        }
+        let mut prev = 0usize;
+        for (i, fr) in frames.iter().enumerate() {
+            let off = fr.offset as usize;
+            let len = fr.length as usize;
+            let end = off.checked_add(len).ok_or("manifest mid: frame span overflow")?;
+            if off < prev || end > data.len() {
+                return Err(format!("manifest mid: frame {i} span {off}..{end} inválido"));
+            }
+            prev = end;
+        }
+        let mut dec = PersistentDecoder::new(decoder_bin);
+        dec.configure(format)?;
+        Ok(PersistentMidChunks {
+            dec,
+            data,
+            frames,
+            header_len,
+            format,
+            chunk_frames,
+            next_frame: 0,
+            chunk_buf: Vec::new(),
+        })
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.dec.pid()
+    }
+
+    /// Decodifica el siguiente grupo de hasta `chunk_frames` frames en `out`.
+    /// Devuelve los bytes escritos (múltiplo exacto de frame_size) o 0 al final.
+    fn read_chunk(&mut self, out: &mut [u8]) -> Result<usize> {
+        if self.next_frame >= self.frames.len() {
+            return Ok(0);
+        }
+        let start_frame = self.next_frame;
+        let count = self.chunk_frames.min(self.frames.len() - start_frame);
+        let frame_size = self.format.frame_size();
+        let needed = count * frame_size;
+        if out.len() < needed {
+            return Err(format!("buffer de chunk insuficiente: {} < {needed}", out.len()));
+        }
+        let start = if start_frame == 0 {
+            0
+        } else {
+            self.frames[start_frame].offset as usize
+        };
+        let end = if start_frame + count < self.frames.len() {
+            self.frames[start_frame + count].offset as usize
+        } else {
+            self.data.len()
+        };
+        if start > end || end > self.data.len() {
+            return Err(format!("rango de chunk mid inválido {start}..{end}"));
+        }
+        let mut chunk = std::mem::take(&mut self.chunk_buf);
+        chunk.clear();
+        if start_frame > 0 {
+            chunk.extend_from_slice(&self.data[..self.header_len]);
+        }
+        chunk.extend_from_slice(&self.data[start..end]);
+        let mut fi = 0usize;
+        let mut sink = |frame: &[u8]| -> Result<()> {
+            if fi >= count {
+                return Err(format!("decoder devolvió frame extra en chunk (esperados {count})"));
+            }
+            if frame.len() != frame_size {
+                return Err(format!("frame decodificado {} bytes != {frame_size}", frame.len()));
+            }
+            out[fi * frame_size..(fi + 1) * frame_size].copy_from_slice(frame);
+            fi += 1;
+            Ok(())
+        };
+        let decode_res = self.dec.decode_data(&chunk, DATA_FLAG_END_OF_CHUNK, &mut sink);
+        self.chunk_buf = chunk;
+        let mut got = decode_res?;
+        // Si el stream tuviera reordenamiento/delay, FLUSH drena los frames que
+        // falten; los chunks del pipeline empiezan en IDR, así que reiniciar el
+        // estado del códec aquí es seguro.
+        if fi < count {
+            let flushed = self.dec.flush(&mut sink)?;
+            got += flushed;
+        }
+        if got != count || fi != count {
+            return Err(format!(
+                "decoder devolvió {got}/{fi} frames en chunk, esperados {count}"
+            ));
+        }
+        self.next_frame += count;
+        Ok(needed)
+    }
+
+    /// Flush de fin de loop: drena/verifica que no sobran frames y reinicia el
+    /// estado del códec conservando el proceso (misma geometría/formato).
+    fn finish_loop(&mut self) -> Result<()> {
+        self.dec
+            .flush(|_frame| Err("decoder devolvió frame extra en FLUSH de fin de loop".to_string()))?;
+        self.next_frame = 0;
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        self.dec.close()
+    }
+}
+
+fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind: EncoderKind, x264_bin: Option<&Path>, decoder_bin: &Path, decoder_backend: DecoderBackend) -> Result<(Vec<u8>, Sps, Pps)> {
     let mid_info = m.stripe("mid").ok_or("manifest sin franja mid")?;
     let width = m.logical_w as usize;
     let height = mid_info.visible_h as usize;
@@ -167,12 +308,23 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&tmp).map_err(|e| format!("tmp: {e}"))?;
 
-    let mut dec = Command::new("ffmpeg")
-        .args(["-v", "error", "-i", mid_path.to_str().ok_or("mid path no UTF-8")?,
-               "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
-        .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
-        .map_err(|e| format!("ffmpeg decode mid: {e}"))?;
-    let mut dec_out = dec.stdout.take().ok_or("ffmpeg decode sin stdout")?;
+    let mut dec: Option<std::process::Child> = None;
+    let mut dec_out: Option<std::process::ChildStdout> = None;
+    let mut persistent_dec: Option<PersistentMidChunks> = None;
+    if decoder_backend == DecoderBackend::Persistent {
+        let format = VideoFormat::yuv420p(width as u32, height as u32)?;
+        persistent_dec = Some(PersistentMidChunks::new(
+            &mid_path, format, m, opts.chunk_frames as usize, decoder_bin,
+        )?);
+    } else {
+        let mut child = Command::new("ffmpeg")
+            .args(["-v", "error", "-i", mid_path.to_str().ok_or("mid path no UTF-8")?,
+                   "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
+            .stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
+            .map_err(|e| format!("ffmpeg decode mid: {e}"))?;
+        dec_out = Some(child.stdout.take().ok_or("ffmpeg decode sin stdout")?);
+        dec = Some(child);
+    }
     let chunk_bytes_max = frame_size * opts.chunk_frames as usize;
     let mut chunk_buf = vec![0u8; chunk_bytes_max];
     let mut edited = Vec::new();
@@ -181,12 +333,18 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
     let mut first_sps: Option<Sps> = None;
     let mut first_pps: Option<Pps> = None;
     loop {
-        let mut got = 0usize;
-        while got < chunk_bytes_max {
-            let n = dec_out.read(&mut chunk_buf[got..]).map_err(|e| format!("leyendo raw mid: {e}"))?;
-            if n == 0 { break; }
-            got += n;
-        }
+        let got = if let Some(pd) = persistent_dec.as_mut() {
+            pd.read_chunk(&mut chunk_buf)?
+        } else {
+            let mut got = 0usize;
+            let out = dec_out.as_mut().ok_or("ffmpeg decode sin stdout")?;
+            while got < chunk_bytes_max {
+                let n = out.read(&mut chunk_buf[got..]).map_err(|e| format!("leyendo raw mid: {e}"))?;
+                if n == 0 { break; }
+                got += n;
+            }
+            got
+        };
         if got == 0 { break; }
         if got % frame_size != 0 {
             return Err(format!("raw mid incompleto: {got} bytes no múltiplo de frame {frame_size}"));
@@ -247,8 +405,13 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
         chunk_idx += 1;
         if got < chunk_bytes_max { break; }
     }
-    let dec_status = dec.wait().map_err(|e| format!("esperando decoder mid: {e}"))?;
-    if !dec_status.success() { return Err("decoder mid falló".into()); }
+    if let Some(mut pd) = persistent_dec.take() {
+        pd.finish_loop()?;
+        pd.close()?;
+    } else if let Some(mut child) = dec.take() {
+        let dec_status = child.wait().map_err(|e| format!("esperando decoder mid: {e}"))?;
+        if !dec_status.success() { return Err("decoder mid falló".into()); }
+    }
     if global_frame != m.frame_count as u64 {
         return Err(format!("mid editado: frames {} != manifest {}", global_frame, m.frame_count));
     }
@@ -453,6 +616,8 @@ fn streaming_splice(
     uni_data: &[u8],
     manifest_encoder: EncoderKind,
     x264_bin: Option<&Path>,
+    decoder_bin: &Path,
+    decoder_backend: DecoderBackend,
 ) -> Result<()> {
     if opts.loops == 0 { return Err("--loop debe ser > 0".into()); }
     if opts.chunk_frames == 0 || opts.chunk_frames % m.gop != 0 {
@@ -529,8 +694,21 @@ fn streaming_splice(
     let loops = opts.loops as u64;
     let mut stopped_early = false;
 
+    let mut persistent_mid: Option<PersistentMidChunks> = if opts.mode != EditMode::Noop
+        && decoder_backend == DecoderBackend::Persistent
+    {
+        let format = VideoFormat::yuv420p(width as u32, height as u32)?;
+        Some(PersistentMidChunks::new(
+            &mid_path, format, m, chunk_frames, decoder_bin,
+        )?)
+    } else {
+        None
+    };
+
     for loop_idx in 0..loops {
-        let mut dec_opt = if opts.mode != EditMode::Noop {
+        let mut dec_opt = if opts.mode != EditMode::Noop
+            && decoder_backend == DecoderBackend::Ffmpeg
+        {
             let mut cmd = Command::new("ffmpeg");
             cmd.args(["-v", "error", "-i", mid_path.to_str().ok_or("mid path no UTF-8")?,
                       "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
@@ -548,24 +726,35 @@ fn streaming_splice(
             let mut x264_rss_kb = 0u64;
             let mut dec_rss_kb = 0u64;
             let mut mid_chunk_opt: Option<MidChunk> = None;
-            if let Some(dec_child) = dec_opt.as_ref() {
+            if opts.mode != EditMode::Noop {
                 let chunk_bytes = frame_size * chunk_frames;
                 let mut raw = vec![0u8; chunk_bytes];
-                let mut got = 0usize;
-                {
-                    let out = dec_out.as_mut().ok_or("decoder mid sin stdout")?;
-                    while got < chunk_bytes {
-                        let n = out.read(&mut raw[got..]).map_err(|e| format!("leyendo raw mid: {e}"))?;
-                        if n == 0 { break; }
-                        got += n;
+                if let Some(pd) = persistent_mid.as_mut() {
+                    let got = pd.read_chunk(&mut raw)?;
+                    if got != chunk_bytes {
+                        return Err(format!("raw mid incompleto en loop {} chunk {}: {got} != {chunk_bytes}",
+                            loop_idx + 1, chunk_in_asset + 1));
                     }
+                    frames_read_loop += chunk_frames;
+                    dec_rss_kb = pd.pid().map(crate::encoder::proc_rss_kb).unwrap_or(0);
+                } else {
+                    let dec_child = dec_opt.as_ref().ok_or("decoder mid sin proceso")?;
+                    let mut got = 0usize;
+                    {
+                        let out = dec_out.as_mut().ok_or("decoder mid sin stdout")?;
+                        while got < chunk_bytes {
+                            let n = out.read(&mut raw[got..]).map_err(|e| format!("leyendo raw mid: {e}"))?;
+                            if n == 0 { break; }
+                            got += n;
+                        }
+                    }
+                    if got != chunk_bytes {
+                        return Err(format!("raw mid incompleto en loop {} chunk {}: {got} != {chunk_bytes}",
+                            loop_idx + 1, chunk_in_asset + 1));
+                    }
+                    frames_read_loop += chunk_frames;
+                    dec_rss_kb = crate::encoder::proc_rss_kb(dec_child.id());
                 }
-                if got != chunk_bytes {
-                    return Err(format!("raw mid incompleto en loop {} chunk {}: {got} != {chunk_bytes}",
-                        loop_idx + 1, chunk_in_asset + 1));
-                }
-                frames_read_loop += chunk_frames;
-                dec_rss_kb = crate::encoder::proc_rss_kb(dec_child.id());
                 let text = if opts.dynamic_text {
                     let time_secs = (global_chunk_index * chunk_frames as u64) / m.fps.max(1) as u64;
                     expand_text_template(&template, global_chunk_index + 1, loop_idx + 1, time_secs)
@@ -658,20 +847,30 @@ fn streaming_splice(
             }
             break;
         }
-        if let Some(mut out) = dec_out.take() {
-            let mut extra = [0u8; 1];
-            let n = out.read(&mut extra).map_err(|e| format!("leyendo fin raw mid: {e}"))?;
-            if n != 0 {
-                return Err(format!("mid decode devolvió frames extra en loop {}", loop_idx + 1));
-            }
-        }
-        if let Some(mut child) = dec_opt.take() {
-            let st = child.wait().map_err(|e| format!("esperando decoder mid: {e}"))?;
-            if !st.success() { return Err(format!("decoder mid falló en loop {}: {:?}", loop_idx + 1, st.code())); }
+        if let Some(pd) = persistent_mid.as_mut() {
+            pd.finish_loop()?;
             if frames_read_loop != m.frame_count as usize {
                 return Err(format!("mid editado: frames {} != manifest {} en loop {}", frames_read_loop, m.frame_count, loop_idx + 1));
             }
+        } else {
+            if let Some(mut out) = dec_out.take() {
+                let mut extra = [0u8; 1];
+                let n = out.read(&mut extra).map_err(|e| format!("leyendo fin raw mid: {e}"))?;
+                if n != 0 {
+                    return Err(format!("mid decode devolvió frames extra en loop {}", loop_idx + 1));
+                }
+            }
+            if let Some(mut child) = dec_opt.take() {
+                let st = child.wait().map_err(|e| format!("esperando decoder mid: {e}"))?;
+                if !st.success() { return Err(format!("decoder mid falló en loop {}: {:?}", loop_idx + 1, st.code())); }
+                if frames_read_loop != m.frame_count as usize {
+                    return Err(format!("mid editado: frames {} != manifest {} en loop {}", frames_read_loop, m.frame_count, loop_idx + 1));
+                }
+            }
         }
+    }
+    if let Some(mut pd) = persistent_mid.take() {
+        pd.close()?;
     }
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
@@ -694,10 +893,15 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
         if !bin.is_file() { return Err(format!("x264 binario no existe: {}", bin.display())); }
         Some(bin)
     } else { None };
+    let decoder_bin = decoder::resolve_decoder_bin(opts.decoder_bin.as_deref());
+    let decoder_backend = decoder::backend_for_path(&decoder_bin);
     let uni_data = fs::read(opts.asset_dir.join("sps_pps.h264")).map_err(|e| format!("sps_pps.h264: {e}"))?;
     let (unified_sps, unified_pps) = extract_sps_pps(&uni_data)?;
     if opts.out == "-" || opts.loops > 1 || opts.dynamic_text || opts.telemetry {
-        return streaming_splice(opts, &m, &unified_sps, &unified_pps, &uni_data, effective_encoder, x264_bin.as_deref());
+        return streaming_splice(
+            opts, &m, &unified_sps, &unified_pps, &uni_data, effective_encoder,
+            x264_bin.as_deref(), &decoder_bin, decoder_backend,
+        );
     }
 
     let mut stripe_names: Vec<&str> = m.stripes.iter().map(|s| s.name.as_str()).collect();
@@ -709,7 +913,10 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
     let mut pieces: Vec<Piece> = Vec::new();
     let mut edited_mid_data: Option<(Vec<u8>, Sps, Pps)> = None;
     if opts.mode != EditMode::Noop {
-        edited_mid_data = Some(edited_mid(&opts.asset_dir, &m, opts, effective_encoder, x264_bin.as_deref())?);
+        edited_mid_data = Some(edited_mid(
+            &opts.asset_dir, &m, opts, effective_encoder, x264_bin.as_deref(),
+            &decoder_bin, decoder_backend,
+        )?);
     }
     for name in &stripe_names {
         let st = m.stripe(name).ok_or_else(|| format!("manifest sin stripe {name}"))?;

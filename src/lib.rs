@@ -3,6 +3,7 @@
 pub mod bench;
 pub mod bench_route2;
 pub mod bitstream;
+pub mod decoder;
 pub mod encoder;
 pub mod font8x16;
 pub mod inspect;

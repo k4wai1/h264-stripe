@@ -1,0 +1,91 @@
+name: build-slim-decoder
+on:
+  push:
+    branches:
+      - exp/slim-decoder
+      - exp/integration-live
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-slim-decoder:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download official FFmpeg n6.1.6 source on runner
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ffmpeg-src"
+          curl -fsSL -o "$RUNNER_TEMP/ffmpeg-6.1.6.tar.xz" \
+            https://ffmpeg.org/releases/ffmpeg-6.1.6.tar.xz
+          sha256sum "$RUNNER_TEMP/ffmpeg-6.1.6.tar.xz" | tee "$RUNNER_TEMP/ffmpeg-6.1.6.tar.xz.sha256"
+          tar -xJf "$RUNNER_TEMP/ffmpeg-6.1.6.tar.xz" -C "$RUNNER_TEMP/ffmpeg-src"
+          test -f "$RUNNER_TEMP/ffmpeg-src/ffmpeg-6.1.6/configure"
+
+      - name: Build static musl h264-stripe-dec in Alpine
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            -v "$PWD":/src \
+            -v "$RUNNER_TEMP/ffmpeg-src/ffmpeg-6.1.6":/ffmpeg-src:ro \
+            -w /src \
+            alpine:3.20 sh -eu -c '
+              apk add --no-cache build-base nasm pkgconfig perl file binutils
+              nasm -v
+              mkdir -p /tmp/ffbuild
+              cp -a /ffmpeg-src /tmp/ffbuild/ffmpeg
+              cd /tmp/ffbuild/ffmpeg
+              ./configure \
+                --prefix=/tmp/ffprefix \
+                --enable-static --disable-shared \
+                --disable-programs --disable-doc --disable-debug \
+                --disable-network --disable-autodetect \
+                --disable-everything \
+                --enable-avcodec --enable-avutil \
+                --disable-avdevice --disable-avfilter --disable-avformat \
+                --disable-swscale --disable-swresample \
+                --enable-decoder=h264 \
+                --enable-parser=h264 \
+                --enable-x86asm \
+                --extra-cflags="-Os -ffunction-sections -fdata-sections" \
+                --extra-ldflags="-Wl,--gc-sections"
+              make -j2
+              test -n "$(find libavcodec/x86 -name "*.o" -print -quit)"
+              make install
+              cd /src
+              mkdir -p dist
+              cc -static -Os -s -Wall -Wextra -Werror \
+                -ffunction-sections -fdata-sections -Wl,--gc-sections \
+                -I/tmp/ffprefix/include \
+                -o dist/h264-stripe-dec tools/h264-stripe-dec.c \
+                $(PKG_CONFIG_PATH=/tmp/ffprefix/lib/pkgconfig pkg-config --static --libs libavcodec libavutil) \
+                -lm -lpthread
+              strip --strip-all dist/h264-stripe-dec
+              file dist/h264-stripe-dec | tee /tmp/h264-stripe-dec-file.txt
+              grep -Eq "statically linked|static-pie linked" /tmp/h264-stripe-dec-file.txt
+              if grep -Ei "glibc|ld-linux|libc.so.6" /tmp/h264-stripe-dec-file.txt; then exit 1; fi
+              ldd dist/h264-stripe-dec || true
+              if readelf -l dist/h264-stripe-dec | grep -q INTERP; then
+                echo "error: PT_INTERP presente en binario supuestamente estático" >&2
+                exit 1
+              fi
+              (cd dist && sha256sum h264-stripe-dec > SHA256SUMS)
+              cat dist/SHA256SUMS
+              ls -l dist/h264-stripe-dec
+            '
+
+      - name: Record FFmpeg source and artifact metadata
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP/ffmpeg-6.1.6.tar.xz.sha256"
+          ls -l dist/h264-stripe-dec
+          cat dist/SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: h264-stripe-dec-musl
+          path: |
+            dist/h264-stripe-dec
+            dist/SHA256SUMS
+          compression-level: 9
