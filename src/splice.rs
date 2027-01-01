@@ -243,16 +243,17 @@ impl PersistentMidChunks {
             chunk.extend_from_slice(&self.data[..self.header_len]);
         }
         chunk.extend_from_slice(&self.data[start..end]);
-        let mut fi = 0usize;
+        let fi = std::cell::Cell::new(0usize);
         let mut sink = |frame: &[u8]| -> Result<()> {
-            if fi >= count {
+            let idx = fi.get();
+            if idx >= count {
                 return Err(format!("decoder devolvió frame extra en chunk (esperados {count})"));
             }
             if frame.len() != frame_size {
                 return Err(format!("frame decodificado {} bytes != {frame_size}", frame.len()));
             }
-            out[fi * frame_size..(fi + 1) * frame_size].copy_from_slice(frame);
-            fi += 1;
+            out[idx * frame_size..(idx + 1) * frame_size].copy_from_slice(frame);
+            fi.set(idx + 1);
             Ok(())
         };
         let decode_res = self.dec.decode_data(&chunk, DATA_FLAG_END_OF_CHUNK, &mut sink);
@@ -261,13 +262,14 @@ impl PersistentMidChunks {
         // Si el stream tuviera reordenamiento/delay, FLUSH drena los frames que
         // falten; los chunks del pipeline empiezan en IDR, así que reiniciar el
         // estado del códec aquí es seguro.
-        if fi < count {
+        if fi.get() < count {
             let flushed = self.dec.flush(&mut sink)?;
             got += flushed;
         }
-        if got != count || fi != count {
+        if got != count || fi.get() != count {
             return Err(format!(
-                "decoder devolvió {got}/{fi} frames en chunk, esperados {count}"
+                "decoder devolvió {got}/{} frames en chunk, esperados {count}",
+                fi.get()
             ));
         }
         self.next_frame += count;
