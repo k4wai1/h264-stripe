@@ -36,6 +36,8 @@ pub struct SpliceOptions {
     pub loops: u32,
     pub dynamic_text: bool,
     pub telemetry: bool,
+    pub mid_preset: Option<String>,
+    pub mid_rc_lookahead: Option<u32>,
 }
 
 impl SpliceOptions {
@@ -48,8 +50,64 @@ impl SpliceOptions {
             encoder: None, x264_bin: None,
             text_bg: TextBg::Opaque, text_outline: false,
             loops: 1, dynamic_text: false, telemetry: false,
+            mid_preset: None, mid_rc_lookahead: None,
         }
     }
+}
+
+/// Resuelve el preset y rc-lookahead efectivos solo para la franja `mid`.
+/// Sin override usa el preset del manifiesto y RC_LOOKAHEAD (40).
+pub fn mid_tuning(m: &Manifest, opts: &SpliceOptions) -> Result<(String, u32)> {
+    let preset = match opts.mid_preset.as_deref() {
+        Some(p) => {
+            encoder::validate_mid_preset(p)?;
+            p.to_string()
+        }
+        None => m.preset.clone(),
+    };
+    let lookahead = opts.mid_rc_lookahead.unwrap_or(encoder::RC_LOOKAHEAD);
+    Ok((preset, lookahead))
+}
+
+/// Calcula el valor CLI de `--chroma-qp-offset` para que el PPS que escribe x264
+/// (offset CLI + ajuste automático por preset) coincida con el PPS unificado.
+/// x264 escribe el mismo `i_chroma_qp_index_offset` en el offset principal y en
+/// el segundo offset de chroma, por lo que un PPS unificado con ambos distintos
+/// es incompatible y se rechaza en lugar de forzar una salida inválida.
+pub fn mid_chroma_qp_offset_cli(preset: &str, unified_pps: &Pps) -> Result<i32> {
+    if unified_pps.chroma_qp_index_offset != unified_pps.second_chroma_qp_index_offset {
+        return Err(format!(
+            "PPS unificado incompatible: chroma_qp_index_offset={} != second_chroma_qp_index_offset={} (x264 escribe el mismo valor en ambos)",
+            unified_pps.chroma_qp_index_offset, unified_pps.second_chroma_qp_index_offset
+        ));
+    }
+    let target = unified_pps.chroma_qp_index_offset;
+    if !(-12..=12).contains(&target) {
+        return Err(format!("PPS unificado: chroma_qp_index_offset={target} fuera de rango x264 [-12,12]"));
+    }
+    let adjust = encoder::x264_preset_chroma_qp_adjust(preset)?;
+    let cli = target - adjust;
+    if !(-32..=32).contains(&cli) {
+        return Err(format!("chroma-qp-offset CLI={cli} fuera de rango x264 [-32,32]"));
+    }
+    Ok(cli)
+}
+
+fn mid_x264_config(
+    m: &Manifest,
+    opts: &SpliceOptions,
+    width: usize,
+    height: usize,
+    unified_pps: &Pps,
+) -> Result<X264EncodeConfig> {
+    let (preset, rc_lookahead) = mid_tuning(m, opts)?;
+    let chroma_qp_offset = mid_chroma_qp_offset_cli(&preset, unified_pps)?;
+    Ok(X264EncodeConfig {
+        width: width as u32, height: height as u32, fps: m.fps, gop: m.gop,
+        level: m.level.clone(), preset, crf: m.crf,
+        bitrate_kbps: m.bitrate_kbps, deblock_idc: m.deblock_idc,
+        strict_vertical_bounds: true, rc_lookahead, chroma_qp_offset,
+    })
 }
 
 pub fn format_mmss(secs: u64) -> String {
@@ -89,12 +147,13 @@ fn level_number(level: &str) -> Result<u32> {
     }
 }
 
-fn x264_params_from_manifest(m: &Manifest) -> String {
+fn x264_params_from_manifest(m: &Manifest, rc_lookahead: u32, chroma_qp_offset: i32) -> String {
     let mut p = format!(
-        "keyint={}:min-keyint={}:scenecut=0:open-gop=0:bframes=0:ref=1:weightp=0:weightb=0:mbtree=0:slices=1:cabac=1:chroma-qp-offset=0:8x8dct=1",
-        m.gop, m.gop
+        "keyint={}:min-keyint={}:scenecut=0:open-gop=0:bframes=0:ref=1:weightp=0:weightb=0:mbtree=0:slices=1:cabac=1:chroma-qp-offset={}:8x8dct=1:rc-lookahead={}",
+        m.gop, m.gop, chroma_qp_offset, rc_lookahead
     );
     if m.deblock_idc == 1 { p.push_str(":no-deblock=1"); }
+    else { p.push_str(":deblock=0,0"); }
     p
 }
 
@@ -147,7 +206,7 @@ struct MidChunk {
     spans: Vec<(usize, usize, bool)>,
 }
 
-fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind: EncoderKind, x264_bin: Option<&Path>) -> Result<(Vec<u8>, Sps, Pps)> {
+fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind: EncoderKind, x264_bin: Option<&Path>, unified_pps: &Pps) -> Result<(Vec<u8>, Sps, Pps)> {
     let mid_info = m.stripe("mid").ok_or("manifest sin franja mid")?;
     let width = m.logical_w as usize;
     let height = mid_info.visible_h as usize;
@@ -161,6 +220,8 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
     let region = opts.region.ok_or("modo de edición requiere --region")?;
     region.validate(width, height)?;
     let text = opts.text.clone().unwrap_or_else(|| "h264-stripe".into());
+    let (mid_preset, mid_rc_lookahead) = mid_tuning(m, opts)?;
+    let chroma_qp_offset = mid_chroma_qp_offset_cli(&mid_preset, unified_pps)?;
 
     let mid_path = asset_dir.join(&mid_info.file);
     let tmp = std::env::temp_dir().join(format!("h264-stripe-splice-{}-{:?}", std::process::id(), opts.mode));
@@ -207,10 +268,10 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
                 let mut enc = Command::new("ffmpeg")
                     .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p",
                            "-s", &format!("{width}x{height}"), "-framerate", &m.fps.to_string(), "-i", "pipe:0",
-                           "-an", "-c:v", "libx264", "-preset", &m.preset, "-profile:v", "high",
+                           "-an", "-c:v", "libx264", "-preset", &mid_preset, "-profile:v", "high",
                            "-level:v", &level_number(&m.level)?.to_string(), "-threads", "1"])
                     .args(rate_args_from_manifest(m))
-                    .args(["-pix_fmt", "yuv420p", "-x264-params", &x264_params_from_manifest(m),
+                    .args(["-pix_fmt", "yuv420p", "-x264-params", &x264_params_from_manifest(m, mid_rc_lookahead, chroma_qp_offset),
                            "-f", "h264", chunk_path.to_str().ok_or("chunk path no UTF-8")?])
                     .stdin(Stdio::piped()).stderr(Stdio::piped())
                     .spawn().map_err(|e| format!("ffmpeg encode mid: {e}"))?;
@@ -225,12 +286,7 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
             }
             EncoderKind::X264Patched => {
                 let bin = x264_bin.ok_or("splice x264-patched sin binario")?;
-                let cfg = X264EncodeConfig {
-                    width: width as u32, height: height as u32, fps: m.fps, gop: m.gop,
-                    level: m.level.clone(), preset: m.preset.clone(), crf: m.crf,
-                    bitrate_kbps: m.bitrate_kbps, deblock_idc: m.deblock_idc,
-                    strict_vertical_bounds: true, rc_lookahead: encoder::RC_LOOKAHEAD,
-                };
+                let cfg = mid_x264_config(m, opts, width, height, unified_pps)?;
                 let args = cfg.args(&chunk_path);
                 encoder::encode_raw_with_x264(&chunk_buf[..got], bin, &args, &tmp, &format!("mid_edit_{chunk_idx}"))?;
             }
@@ -420,14 +476,17 @@ fn encode_mid_chunk_ffmpeg(
     width: usize,
     height: usize,
     out_path: &Path,
+    mid_preset: &str,
+    mid_rc_lookahead: u32,
+    chroma_qp_offset: i32,
 ) -> Result<()> {
     let mut enc = Command::new("ffmpeg")
         .args(["-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p",
                "-s", &format!("{width}x{height}"), "-framerate", &m.fps.to_string(), "-i", "pipe:0",
-               "-an", "-c:v", "libx264", "-preset", &m.preset, "-profile:v", "high",
+               "-an", "-c:v", "libx264", "-preset", mid_preset, "-profile:v", "high",
                "-level:v", &level_number(&m.level)?.to_string(), "-threads", "1"])
         .args(rate_args_from_manifest(m))
-        .args(["-pix_fmt", "yuv420p", "-x264-params", &x264_params_from_manifest(m),
+        .args(["-pix_fmt", "yuv420p", "-x264-params", &x264_params_from_manifest(m, mid_rc_lookahead, chroma_qp_offset),
                "-f", "h264", out_path.to_str().ok_or("chunk path no UTF-8")?])
         .stdin(Stdio::piped()).stderr(Stdio::piped())
         .spawn().map_err(|e| format!("ffmpeg encode mid: {e}"))?;
@@ -470,6 +529,8 @@ fn streaming_splice(
     let deblock_idc = opts.deblock_override.unwrap_or(m.deblock_idc);
     if deblock_idc != 1 && deblock_idc != 2 { return Err("deblock idc debe ser 1 o 2".into()); }
     let max_frame_num = unified_sps.max_frame_num();
+    let (mid_preset, mid_rc_lookahead) = mid_tuning(m, opts)?;
+    let chroma_qp_offset = mid_chroma_qp_offset_cli(&mid_preset, unified_pps)?;
 
     let mut stripe_names: Vec<&str> = m.stripes.iter().map(|s| s.name.as_str()).collect();
     let order = ["top", "mid", "bot"];
@@ -586,18 +647,13 @@ fn streaming_splice(
                 match manifest_encoder {
                     EncoderKind::X264Patched => {
                         let bin = x264_bin.ok_or("streaming x264-patched sin binario")?;
-                        let cfg = X264EncodeConfig {
-                            width: width as u32, height: height as u32, fps: m.fps, gop: m.gop,
-                            level: m.level.clone(), preset: m.preset.clone(), crf: m.crf,
-                            bitrate_kbps: m.bitrate_kbps, deblock_idc: m.deblock_idc,
-                            strict_vertical_bounds: true, rc_lookahead: encoder::RC_LOOKAHEAD,
-                        };
+                        let cfg = mid_x264_config(m, opts, width, height, unified_pps)?;
                         let args = cfg.args(&chunk_path);
                         let stats = encoder::encode_raw_with_x264_stats(&raw, bin, &args, &tmp, &tag)?;
                         x264_rss_kb = stats.peak_rss_kb;
                     }
                     EncoderKind::Ffmpeg => {
-                        encode_mid_chunk_ffmpeg(&raw, m, width, height, &chunk_path)?;
+                        encode_mid_chunk_ffmpeg(&raw, m, width, height, &chunk_path, &mid_preset, mid_rc_lookahead, chroma_qp_offset)?;
                     }
                 }
                 let chunk_data = fs::read(&chunk_path).map_err(|e| format!("leyendo chunk: {e}"))?;
@@ -678,6 +734,9 @@ fn streaming_splice(
 }
 
 pub fn splice(opts: &SpliceOptions) -> Result<()> {
+    if let Some(p) = opts.mid_preset.as_deref() {
+        encoder::validate_mid_preset(p)?;
+    }
     let m = Manifest::load_file(&opts.asset_dir.join("manifest.json"))?;
     let manifest_encoder = EncoderKind::parse(&m.encoder)?;
     if let Some(requested) = opts.encoder {
@@ -709,7 +768,7 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
     let mut pieces: Vec<Piece> = Vec::new();
     let mut edited_mid_data: Option<(Vec<u8>, Sps, Pps)> = None;
     if opts.mode != EditMode::Noop {
-        edited_mid_data = Some(edited_mid(&opts.asset_dir, &m, opts, effective_encoder, x264_bin.as_deref())?);
+        edited_mid_data = Some(edited_mid(&opts.asset_dir, &m, opts, effective_encoder, x264_bin.as_deref(), &unified_pps)?);
     }
     for name in &stripe_names {
         let st = m.stripe(name).ok_or_else(|| format!("manifest sin stripe {name}"))?;
@@ -839,5 +898,122 @@ mod tests {
         assert_eq!(expand_text_template("A {foo} {chunk}", 3, 1, 4), "A {foo} 3");
         assert_eq!(format_mmss(0), "00:00");
         assert_eq!(format_mmss(125), "02:05");
+    }
+
+    fn sample_manifest() -> Manifest {
+        Manifest {
+            version: 2, source: "fixtures/norm_720p_10s.mp4".into(),
+            logical_w: 1280, logical_h: 720, coded_w: 1280, coded_h: 720,
+            mb_w: 80, mb_h: 45, crop_left: 0, crop_right: 0, crop_top: 0, crop_bottom: 0,
+            fps: 24, gop: 48, stripe_y: 128, stripe_h: 64, deblock_idc: 2,
+            preset: "medium".into(), crf: Some(18.0), bitrate_kbps: None,
+            level: "3.2".into(), profile: "high".into(),
+            encoder: "x264-patched".into(), strict_vertical_bounds: true,
+            encoder_binary_sha256: None, encoder_patch_sha256: None, x264_commit: None,
+            frame_count: 48, stripes: Vec::new(), gops: Vec::new(), checksums: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn mid_tuning_defaults_and_overrides() {
+        let m = sample_manifest();
+        let mut o = SpliceOptions::noop("/tmp/asset", "/tmp/out.h264");
+        assert_eq!(mid_tuning(&m, &o).unwrap(), ("medium".to_string(), encoder::RC_LOOKAHEAD));
+        o.mid_preset = Some("veryfast".into());
+        o.mid_rc_lookahead = Some(0);
+        assert_eq!(mid_tuning(&m, &o).unwrap(), ("veryfast".to_string(), 0));
+        o.mid_preset = Some("slow".into());
+        assert!(mid_tuning(&m, &o).is_err());
+    }
+
+    fn sample_pps(chroma_qp: i32, second_chroma_qp: i32) -> Pps {
+        Pps {
+            pps_id: 0, sps_id: 0, entropy_coding_mode_flag: true,
+            bottom_field_pic_order_in_frame_present_flag: false, num_slice_groups_minus1: 0,
+            num_ref_idx_l0_default_active_minus1: 0, num_ref_idx_l1_default_active_minus1: 0,
+            weighted_pred_flag: false, weighted_bipred_idc: 0, pic_init_qp_minus26: 0,
+            pic_init_qs_minus26: 0, chroma_qp_index_offset: chroma_qp,
+            deblocking_filter_control_present_flag: true, constrained_intra_pred_flag: false,
+            redundant_pic_cnt_present_flag: false, transform_8x8_mode_flag: true,
+            pic_scaling_matrix_present_flag: false, second_chroma_qp_index_offset: second_chroma_qp,
+        }
+    }
+
+    #[test]
+    fn mid_x264_config_preserves_deblock_and_tuning() {
+        let m = sample_manifest();
+        let pps_u = sample_pps(-2, -2);
+        let mut o = SpliceOptions::noop("/tmp/asset", "/tmp/out.h264");
+        o.mid_preset = Some("superfast".into());
+        o.mid_rc_lookahead = Some(0);
+        let cfg = mid_x264_config(&m, &o, 1280, 64, &pps_u).unwrap();
+        assert_eq!(cfg.preset, "superfast");
+        assert_eq!(cfg.rc_lookahead, 0);
+        assert_eq!(cfg.deblock_idc, 2);
+        let args = cfg.args(Path::new("/tmp/mid.h264"));
+        assert!(args.windows(2).any(|w| w == ["--preset", "superfast"]));
+        assert!(args.windows(2).any(|w| w == ["--deblock", "0:0"]));
+        assert!(!args.iter().any(|a| a == "--no-deblock"));
+
+        let mut m1 = sample_manifest();
+        m1.deblock_idc = 1;
+        let cfg1 = mid_x264_config(&m1, &o, 1280, 64, &pps_u).unwrap();
+        let args1 = cfg1.args(Path::new("/tmp/mid.h264"));
+        assert!(args1.iter().any(|a| a == "--no-deblock"));
+        assert!(!args1.iter().any(|a| a == "--deblock"));
+    }
+
+    #[test]
+    fn mid_x264_config_compensates_chroma_qp_for_all_presets() {
+        let m = sample_manifest();
+        let pps_u = sample_pps(-2, -2);
+        for preset in encoder::MID_PRESETS {
+            let mut o = SpliceOptions::noop("/tmp/asset", "/tmp/out.h264");
+            o.mid_preset = Some(preset.into());
+            let cfg = mid_x264_config(&m, &o, 1280, 64, &pps_u).unwrap();
+            let expected_cli = match preset {
+                "medium" => 0,
+                "faster" | "veryfast" | "superfast" => -2,
+                other => panic!("preset inesperado {other}"),
+            };
+            assert_eq!(cfg.chroma_qp_offset, expected_cli, "preset {preset}");
+            let args = cfg.args(Path::new("/tmp/mid.h264"));
+            let expected_cli_s = expected_cli.to_string();
+            assert!(args.windows(2).any(|w| w[0] == "--chroma-qp-offset" && w[1] == expected_cli_s),
+                "args sin offset CLI esperado para {preset}: {args:?}");
+            let final_pps_offset = cfg.chroma_qp_offset
+                + encoder::x264_preset_chroma_qp_adjust(preset).unwrap();
+            assert_eq!(final_pps_offset, pps_u.chroma_qp_index_offset,
+                "PPS final no coincide con unificado para {preset}");
+        }
+    }
+
+    #[test]
+    fn mid_chroma_qp_offset_rejects_incompatible_unified_pps() {
+        let mismatched = sample_pps(-2, 0);
+        assert!(mid_chroma_qp_offset_cli("medium", &mismatched).is_err());
+        let out_of_range = sample_pps(13, 13);
+        assert!(mid_chroma_qp_offset_cli("medium", &out_of_range).is_err());
+        let ok = sample_pps(0, 0);
+        assert_eq!(mid_chroma_qp_offset_cli("medium", &ok).unwrap(), 2);
+        assert_eq!(mid_chroma_qp_offset_cli("faster", &ok).unwrap(), 0);
+    }
+
+    #[test]
+    fn ffmpeg_mid_params_preserve_deblock_and_rc_lookahead() {
+        let m = sample_manifest();
+        let p = x264_params_from_manifest(&m, 10, -2);
+        assert!(p.contains("rc-lookahead=10"));
+        assert!(p.contains("chroma-qp-offset=-2"));
+        assert!(p.contains("deblock=0,0"));
+        assert!(!p.contains("no-deblock=1"));
+
+        let mut m1 = sample_manifest();
+        m1.deblock_idc = 1;
+        let p1 = x264_params_from_manifest(&m1, 0, 0);
+        assert!(p1.contains("rc-lookahead=0"));
+        assert!(p1.contains("chroma-qp-offset=0"));
+        assert!(p1.contains("no-deblock=1"));
+        assert!(!p1.contains("deblock=0,0"));
     }
 }

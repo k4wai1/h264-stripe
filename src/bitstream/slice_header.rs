@@ -506,6 +506,18 @@ mod tests {
     }
 
     #[test]
+    fn pps_validator_rejects_chroma_qp_offset_mismatch() {
+        let piece = pps(0);
+        let mut unified = pps(0);
+        unified.chroma_qp_index_offset = -2;
+        unified.second_chroma_qp_index_offset = -2;
+        assert!(validate_pps_compatible(&piece, &unified).is_err());
+        unified.chroma_qp_index_offset = 0;
+        unified.second_chroma_qp_index_offset = -2;
+        assert!(validate_pps_compatible(&piece, &unified).is_err());
+    }
+
+    #[test]
     fn p_slice_preserves_cabac_init_and_payload() {
         let sps_piece = sps_720();
         let sps_u = sps_720();
