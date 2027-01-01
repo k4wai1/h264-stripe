@@ -7,7 +7,7 @@ use crate::flv::{extract_sps_pps_nals, video_dts_ms, FlvMuxer, FlvTagSink, FlvWr
 use crate::manifest::{FrameIdx, Manifest};
 use crate::overlay::{paint_blink, paint_text_with, Region, TextBg};
 use crate::prepare::{extract_sps_pps, vcl_frame_spans};
-use crate::rtmp::{is_rtmp_url, parse_rtmp_url, PacingReport, Pacer, RtmpClient};
+use crate::rtmp::{connect_tcp, is_rtmp_url, parse_rtmp_url, PacingReport, Pacer};
 use crate::Result;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -589,7 +589,7 @@ fn streaming_splice(
         let (sps_nal, pps_nal) = extract_sps_pps_nals(uni_data)?;
         let out_sink: Box<dyn FlvTagSink> = if rust_rtmp {
             let url = parse_rtmp_url(&opts.out)?;
-            let client = RtmpClient::connect_tcp(&url)?;
+            let client = connect_tcp(&url)?;
             Box::new(client)
         } else {
             let p = Path::new(&opts.out);

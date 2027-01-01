@@ -1235,18 +1235,18 @@ impl<T: Read + Write> RtmpClient<T> {
         self.publishing = true;
         Ok(stream_id)
     }
+}
 
-    pub fn connect_tcp(url: &RtmpUrl) -> Result<RtmpClient<TcpStream>> {
-        let stream = TcpStream::connect((url.host.as_str(), url.port))
-            .map_err(|e| format!("RTMP conexión a {}:{} falló: {e}", url.host, url.port))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
-        let _ = stream.set_nodelay(true);
-        let mut client = RtmpClient::new(stream);
-        client.handshake()?;
-        client.connect_and_publish(url)?;
-        Ok(client)
-    }
+pub fn connect_tcp(url: &RtmpUrl) -> Result<RtmpClient<TcpStream>> {
+    let stream = TcpStream::connect((url.host.as_str(), url.port))
+        .map_err(|e| format!("RTMP conexión a {}:{} falló: {e}", url.host, url.port))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_nodelay(true);
+    let mut client = RtmpClient::new(stream);
+    client.handshake()?;
+    client.connect_and_publish(url)?;
+    Ok(client)
 }
 
 impl<T: Read + Write> FlvTagSink for RtmpClient<T> {
@@ -1405,7 +1405,7 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::flv::{flv_timestamp_u32, FlvTagSink, FLV_TAG_AUDIO, FLV_TAG_VIDEO};
+    use crate::flv::{FlvTagSink, FLV_TAG_AUDIO, FLV_TAG_VIDEO};
     use std::io::{self, Cursor, Read, Write};
 
     struct MockTransport {
