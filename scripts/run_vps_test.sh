@@ -12,6 +12,7 @@ Uso: ./run_vps_test.sh local|yt
 
 Variables de entorno:
   LOOPS        Número de vueltas del asset de 10 s (entero > 0).
+  CHUNK_FRAMES Número de frames por chunk para splice (entero > 0; por defecto 48).
   RAND_SEED    Semilla opcional u64 para {rand10} (añade --rand-seed).
   PIN_CPU=1    Fija la ejecución a CPU 0 con taskset -c 0 (si existe taskset).
   YT_KEY       Clave de emisión de YouTube (solo modo yt, obligatoria).
@@ -59,10 +60,17 @@ case "$MODE" in
         ;;
 esac
 
+CHUNK_FRAMES=${CHUNK_FRAMES:-48}
+
 case "$LOOPS" in
     ''|*[!0-9]*) die "LOOPS debe ser un entero positivo" ;;
 esac
 [ "$LOOPS" -gt 0 ] || die "LOOPS debe ser > 0"
+
+case "$CHUNK_FRAMES" in
+    ''|*[!0-9]*) die "CHUNK_FRAMES debe ser un entero positivo" ;;
+esac
+[ "$CHUNK_FRAMES" -gt 0 ] || die "CHUNK_FRAMES debe ser > 0"
 
 if [ -n "${RAND_SEED:-}" ]; then
     case "$RAND_SEED" in
@@ -231,6 +239,7 @@ set -- ./h264-stripe splice \
     --dynamic-text \
     --deblock-idc2 \
     --loop "$LOOPS" \
+    --chunk-frames "$CHUNK_FRAMES" \
     --loop-audio \
     --telemetry
 if [ -n "${RAND_SEED:-}" ]; then
