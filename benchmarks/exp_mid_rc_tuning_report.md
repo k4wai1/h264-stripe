@@ -225,7 +225,7 @@ ldd benchmarks/work/exp_mid/ci-bin/h264-stripe || true
 | Commit x264 | `0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee` |
 | Binario x264 esperado (`bin/x264-stripe-enc`) | `5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64` |
 | Parche `patches/x264-strict-vertical-bounds.patch` | `584fef60abcf44895ddc946cc88affde04387cfed12bd72f2c177ad6e9739920` |
-| Artefacto CI `h264-stripe-musl` (run `53154804867`, commit `93346bf`) | `f1d986079cf7b9d7ce0b1a76b63026b4781bace6637980acd9ea2f3c9eb95a2a` (1024808 bytes) |
+| Artefacto CI `h264-stripe-musl` (run `53157356690`, commit `d4ed569`) | `ab23c14f08dee09a1317a22dbfb3209a5914235967f6eca3c73a4ca1242ce167` (1024808 bytes) |
 
 ## Validación local serializada: PENDIENTE
 
