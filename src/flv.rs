@@ -1179,7 +1179,7 @@ mod tests {
             vec![0, 23, 46, 69]
         );
         for (i, (ts, payload)) in audio_raw.iter().enumerate() {
-            assert_eq!(*ts, audio_dts_ms(i as u64, 44100).unwrap());
+            assert_eq!(*ts as u64, audio_dts_ms(i as u64, 44100).unwrap());
             assert_eq!(payload[0], 0x10 + i as u8);
         }
         assert!(timestamps.windows(2).all(|w| w[0] <= w[1]));
