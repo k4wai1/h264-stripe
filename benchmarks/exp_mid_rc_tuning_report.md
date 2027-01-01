@@ -7,8 +7,8 @@
 - Implementación Rust/CLI y scripts de medición: incluidos en esta rama.
 - Workflow CI común: `.github/workflows/exp-build.yml` (idéntico byte a byte en las tres ramas `exp/**`).
 - Corrección PPS/chroma QP y agrupación por hashes aplicada en esta rama; fallos previos del smoke y su causa/corrección quedan documentados en §1 y §2.
-- **Validación local serializada: COMPLETADA** (cribado completo, fase 120 s y confirmación 1080p; ver §3). Perfil recomendado: **VERYFAST:10**.
-- **Emisión FLV/RTMP real: PENDIENTE** de comprobación live local del orquestador; no se declara validada.
+- **Validación local serializada: COMPLETADA** (cribado completo, fase 120 s, confirmación 1080p y emisión FLV local 120 s; ver §3). Perfil recomendado: **VERYFAST:10**.
+- **Emisión FLV local 120 s: COMPLETADA** (§3.5). **YouTube/RTMP real: no evaluado**; no se declara validada la emisión a YouTube/RTMP.
 
 ## 1. Resultados reales del smoke local (run `screen-smoke-1`, commit `a775ca7`, antes de esta corrección)
 
@@ -122,7 +122,18 @@ Artefacto: `benchmarks/work/exp_mid/final-1/summary.md`. **Ambos finalistas: dec
 
 **VERYFAST:10 como perfil ganador equilibrado.** `superfast:0` tiene menor mediana de `encode_ms`, pero peor PSNR (`70.190728` vs `70.719595` en 720p; `70.607347` vs `71.297144` en 1080p), mayores picos de chunk (`2381.4` vs `2266.7` kbps en 120 s; `2591.6` vs `2468.7` kbps en 1080p) y `video mean=1913.455 kbps`; sumando AAC ~161 kbps supera ~2.07 Mbps y viola el objetivo ~1.85–2.0 Mbps. `veryfast:10` tiene `video mean=1825.973 kbps`; con AAC ~161 kbps queda ~1.987 Mbps, dentro del objetivo.
 
-**No se declara validada la emisión FLV/RTMP real**; queda pendiente una comprobación live local del orquestador.
+La emisión FLV local 120 s de `veryfast:10` se valida en §3.5; **YouTube/RTMP real no ha sido evaluado** y no se declara validado.
+
+### 3.5 Validación live FLV local 120 s (veryfast:10, `--loop 12`)
+
+Artefacto: `benchmarks/work/exp_mid/live-veryfast-120s/` (`validation.log`, `ffmpeg.log`, `telemetry.log`, `SHA256SUMS`, `dryrun_120s.flv`). Pipeline: `splice` con `veryfast:10` / `la=10` + `FFmpeg -re -f h264 -r 24` + AAC continuo, `-c:v copy -c:a copy`, 120 s. Binario medido `ab23c14f08dee09a1317a22dbfb3209a5914235967f6eca3c73a4ca1242ce167`; x264 esperado `5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64`.
+
+- `validation.log`: decode stderr vacío; duración `120.001 s`; tamaño `29,944,192` bytes; bitrate `1,996,262 bps` (`1.996 Mbps`); `60` keyframes exactos `0..118 s` cada `2.000 s`; `2880` paquetes de vídeo; `60` chunks con `encode_ms` mediana `326.2`, máx `569.9`; vídeo medio `1826.0 kbps`.
+- Memoria: RSS Rust spread `0.04` / drift `+0.02` MB; RSS x264 spread `1.00` / drift `+0.00` MB; RSS decoder spread `0.44` / drift `+0.22` MB.
+- Ritmo: wall `120.647556 s`, speed `0.995x`, fps `23.87`. Resultado: `VALIDACIÓN DRY-RUN OK`. `ffmpeg.log`: `0` bytes.
+- FLV SHA-256: `910749b4356b583b5b84acecbb4c02d24cdcb3654c3db9cc1d3f23b05f51df42`.
+
+La emisión **FLV local** queda **COMPLETADA**. **YouTube/RTMP real no ha sido evaluado** y no se declara validado.
 
 ## 4. Diseño
 
@@ -287,4 +298,4 @@ ldd benchmarks/work/exp_mid/ci-bin/h264-stripe || true
 
 ## Validación local serializada: COMPLETADA
 
-Resultados reales del cribado (`benchmarks/work/exp_mid/screen-full-3/summary.md`), fase 120 s y confirmación 1080p (`benchmarks/work/exp_mid/final-1/summary.md`) registrados en §3. Perfil recomendado: **VERYFAST:10**. La emisión FLV/RTMP real queda pendiente de comprobación live local del orquestador y no se declara validada.
+Resultados reales del cribado (`benchmarks/work/exp_mid/screen-full-3/summary.md`), fase 120 s y confirmación 1080p (`benchmarks/work/exp_mid/final-1/summary.md`) registrados en §3. Perfil recomendado: **VERYFAST:10**. La emisión FLV local 120 s (`benchmarks/work/exp_mid/live-veryfast-120s/`) quedó **COMPLETADA** (`VALIDACIÓN DRY-RUN OK`, FLV SHA-256 `910749b4356b583b5b84acecbb4c02d24cdcb3654c3db9cc1d3f23b05f51df42`). **YouTube/RTMP real no evaluado**; no se declara validada la emisión a YouTube/RTMP.
