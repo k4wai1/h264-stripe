@@ -97,8 +97,9 @@ Worktree: `/home/luis/mis-repos/h264-stripe-exp/rust-flv-muxer`
     Los sequence headers AVC/AAC se envían como mensajes RTMP en timestamp 0 una sola
     vez (los produce el muxer al inicio). No se envían bytes de archivo FLV por TCP.
   - **Handshake simple**: C0+C1 (1+1536 = 1537 bytes), lectura S0+S1+S2 (1+1536+1536),
-    validación de S0 versión 3, campo zero de S1 y S2 como eco de C1; C2 = eco
-    exacto de S1.
+    validación de S0 versión 3; S1 admite bytes 4..8 (epoch/time) arbitrarios y S2
+    se consume sin exigir eco exacto de C1 (sin validación criptográfica/digest);
+    C2 = eco exacto de S1.
   - **Chunks RTMP**: chunk size de salida 4096 (Set Chunk Size al inicio; 128 por
     defecto antes de cambiarlo), cabeceras fmt 0/1/2/3 de entrada, continuación de
     mensajes grandes con fmt 3, `message stream ID` little-endian en cabecera de
@@ -415,6 +416,18 @@ Resultados Acknowledgement 10 s: COMPLETADOS.
   acumulado sin bloquearlo. Logs en
   `benchmarks/work/integration/ack-loopback-10s/`.
 
+### Compatibilidad de handshake RTMP (S1/S2) y prueba YouTube
+
+- Corrección de interoperabilidad: el handshake simple ahora acepta S1 con
+  bytes 4..8 (epoch/time) arbitrarios; exige S0 versión 3 y leer S1/S2 completos
+  (1536 bytes cada uno). S2 se consume sin exigir eco exacto de C1 (sin
+  validación criptográfica/digest); C2 sigue siendo eco exacto de S1.
+- Motivo: la primera prueba contra YouTube no listado falló antes de
+  connect/publish con `RTMP handshake: campo zero de S1 inválido` porque el
+  servidor usa un epoch/time distinto de cero en S1.
+- Prueba YouTube / Prueba B: PENDIENTE de repetición por el orquestador con el
+  binario nuevo; no se declara YouTube validado.
+
 ### Estado y recomendación de integración
 
 - Probe loopback 10 s + ping: COMPLETADO.
@@ -422,7 +435,8 @@ Resultados Acknowledgement 10 s: COMPLETADOS.
 - Prueba local de Acknowledgement RTMP (Window Ack Size pequeño): COMPLETADA.
 - Listener FFmpeg: NO DISPONIBLE en este host (build `--enable-librtmp` sin
   `-listen`); no validado.
-- YouTube, RTMPS y reconexión automática: NO evaluados.
+- YouTube: PENDIENTE de repetición de Prueba B; no validado. RTMPS y reconexión
+  automática: NO evaluados.
 - Recomendación de integración: el cliente/muxer Rust está listo para prueba
   real en el entorno destino (texto dinámico + audio + loop + RTMP
   loopback/ping/pacing/Ack); la integración en producción queda SUJETA A PRUEBA

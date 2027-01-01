@@ -700,6 +700,11 @@ fn random_c1() -> [u8; 1536] {
     c1
 }
 
+/// Handshake simple RTMP: C0+C1 (1537 bytes) -> S0+S1+S2 -> C2 = eco exacto de S1.
+/// Política de interoperabilidad: S0 debe ser versión 3 y S1/S2 deben leerse
+/// completos (1536 bytes cada uno). Los bytes 4..8 de S1 (epoch/time) son
+/// arbitrarios; S2 se consume para mantener el framing pero no se valida byte a
+/// byte contra C1 (handshake simple sin validación criptográfica/digest).
 pub fn perform_handshake<T: Read + Write>(
     transport: &mut T,
     c1: &[u8; 1536],
@@ -728,16 +733,13 @@ pub fn perform_handshake<T: Read + Write>(
     transport
         .read_exact(&mut s1)
         .map_err(|e| format!("RTMP handshake EOF/error leyendo S1: {e}"))?;
-    if s1[4..8].iter().any(|&b| b != 0) {
-        return Err("RTMP handshake: campo zero de S1 inválido".into());
-    }
     let mut s2 = [0u8; 1536];
     transport
         .read_exact(&mut s2)
         .map_err(|e| format!("RTMP handshake EOF/error leyendo S2: {e}"))?;
-    if &s2 != c1 {
-        return Err("RTMP handshake: S2 no es eco de C1".into());
-    }
+    // S2 no se valida contra C1: aceptar servidores modernos/YouTube que no
+    // devuelvan eco exacto sin implementar digest complejo.
+    let _ = s2;
     // C2 = eco de S1.
     transport
         .write_all(&s1)
@@ -979,15 +981,12 @@ impl<T: RtmpTransport> RtmpClient<T> {
         let mut s1 = [0u8; 1536];
         self.read_exact_transport(&mut s1)
             .map_err(|e| format!("RTMP handshake leyendo S1: {e}"))?;
-        if s1[4..8].iter().any(|&b| b != 0) {
-            return Err("RTMP handshake: campo zero de S1 inválido".into());
-        }
         let mut s2 = [0u8; 1536];
         self.read_exact_transport(&mut s2)
             .map_err(|e| format!("RTMP handshake leyendo S2: {e}"))?;
-        if &s2 != c1 {
-            return Err("RTMP handshake: S2 no es eco de C1".into());
-        }
+        // S1[4..8] (epoch/time) es arbitrario y S2 no se valida contra C1:
+        // handshake simple sin validación criptográfica; C2 = eco de S1.
+        let _ = s2;
         self.write_raw(&s1)?;
         self.transport
             .flush()
@@ -2077,45 +2076,71 @@ mod tests {
     #[test]
     fn handshake_synthetic_validation() {
         let c1 = [0x42u8; 1536];
-        let mut s1 = [0x24u8; 1536];
-        s1[4..8].fill(0);
+
+        // S1 con zero field = 0 y S2 = eco de C1.
+        let mut s1_zero = [0x24u8; 1536];
+        s1_zero[4..8].fill(0);
         let mut input = Vec::new();
         input.push(3u8); // S0
-        input.extend_from_slice(&s1);
+        input.extend_from_slice(&s1_zero);
         input.extend_from_slice(&c1); // S2 = eco C1
         let mut transport = MockTransport::new(input);
         perform_handshake(&mut transport, &c1).unwrap();
         assert_eq!(transport.output.len(), 1537 + 1536);
         assert_eq!(transport.output[0], 3);
         assert_eq!(&transport.output[1..1537], &c1);
-        assert_eq!(&transport.output[1537..], &s1);
+        assert_eq!(&transport.output[1537..], &s1_zero);
+
+        // S1 con epoch/time no cero (servidores modernos/YouTube) y S2 eco.
+        let mut s1_epoch = [0x24u8; 1536];
+        s1_epoch[4..8].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+        let mut input_epoch = Vec::new();
+        input_epoch.push(3u8);
+        input_epoch.extend_from_slice(&s1_epoch);
+        input_epoch.extend_from_slice(&c1);
+        let mut tr_epoch = MockTransport::new(input_epoch);
+        perform_handshake(&mut tr_epoch, &c1).unwrap();
+        assert_eq!(&tr_epoch.output[1537..], &s1_epoch);
+
+        // S2 que no es eco exacto de C1: se acepta sin validación criptográfica
+        // (handshake simple); C2 sigue siendo eco exacto de S1.
+        let mut input_non_echo = Vec::new();
+        input_non_echo.push(3u8);
+        input_non_echo.extend_from_slice(&s1_epoch);
+        input_non_echo.extend_from_slice(&[0x33u8; 1536]);
+        let mut tr_non_echo = MockTransport::new(input_non_echo);
+        perform_handshake(&mut tr_non_echo, &c1).unwrap();
+        assert_eq!(tr_non_echo.output.len(), 1537 + 1536);
+        assert_eq!(&tr_non_echo.output[1537..], &s1_epoch);
 
         // S0 inválido.
         let mut bad = vec![4u8];
-        bad.extend_from_slice(&s1);
+        bad.extend_from_slice(&s1_zero);
         bad.extend_from_slice(&c1);
         let mut tr = MockTransport::new(bad);
         assert!(perform_handshake(&mut tr, &c1).unwrap_err().contains("S0"));
 
-        // S2 que no es eco de C1.
-        let mut bad2 = vec![3u8];
-        bad2.extend_from_slice(&s1);
-        bad2.extend_from_slice(&[0u8; 1536]);
-        let mut tr2 = MockTransport::new(bad2);
-        assert!(perform_handshake(&mut tr2, &c1).unwrap_err().contains("S2"));
-
-        // S1 con campo zero inválido.
-        let mut bad3 = vec![3u8];
-        let mut bad_s1 = s1;
-        bad_s1[4] = 1;
-        bad3.extend_from_slice(&bad_s1);
-        bad3.extend_from_slice(&c1);
-        let mut tr3 = MockTransport::new(bad3);
-        assert!(perform_handshake(&mut tr3, &c1).unwrap_err().contains("S1"));
-
         // EOF en handshake.
         let mut tr4 = MockTransport::new(Vec::new());
         assert!(perform_handshake(&mut tr4, &c1).unwrap_err().contains("EOF"));
+    }
+
+    #[test]
+    fn client_handshake_accepts_s1_epoch_and_non_echo_s2() {
+        let c1 = [0x11u8; 1536];
+        let mut s1 = [0x22u8; 1536];
+        s1[4..8].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut input = Vec::new();
+        input.push(3u8);
+        input.extend_from_slice(&s1);
+        input.extend_from_slice(&[0x55u8; 1536]); // S2 no eco
+        let mut client = RtmpClient::new(MockTransport::new(input));
+        client.handshake_with_c1(&c1).unwrap();
+        let transport = client.into_transport();
+        assert_eq!(transport.output.len(), 1537 + 1536);
+        assert_eq!(transport.output[0], 3);
+        assert_eq!(&transport.output[1..1537], &c1);
+        assert_eq!(&transport.output[1537..], &s1);
     }
 
     fn build_publish_server_stream(reject_publish: bool) -> Vec<u8> {
