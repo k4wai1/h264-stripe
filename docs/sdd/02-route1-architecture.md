@@ -1,6 +1,6 @@
 # 02 — Arquitectura Ruta 1 (sin parchear `x264`)
 
-La Ruta 1 prepara un asset como tres piezas H.264 independientes (`top`, `mid`, `bot`), reescribe en Rust puro las cabeceras de slice para ensamblarlas en un único frame por GOP, y solo recodifica `mid` cuando se edita su `region`. No requiere modificar `x264`.
+La Ruta 1 prepara un asset v2 como N piezas H.264 independientes de ancho completo, con rol `buffer` o `editable` (configurables con `--editable y:h[,y:h...]`), reescribe en Rust puro las cabeceras de slice para ensamblarlas en un único frame por GOP, y solo recodifica las franjas editables cuando se editan sus slots/regiones. Las franjas `buffer` se copian tal cual. No requiere modificar `x264`. El estándar operativo del asset v2 está en `docs/STANDARD_ASSET.md`.
 
 ## 1. Geometría H.264 y costuras
 
@@ -20,83 +20,78 @@ La Ruta 1 prepara un asset como tres piezas H.264 independientes (`top`, `mid`, 
 | 1280x720 | 80 × 45 | 1280 × 720 | sin crop |
 | 1920x1080 | 120 × 68 | 1920 × 1088 | `bottom = 4` unidades = 8 px (unidad de crop 2 px en 4:2:0 progresivo) |
 
-En 1080p, las filas codificadas 1080..1087 son padding (no visibles). Si `bot` toca el fondo, **se padea la fuente a múltiplo de 16 antes de codificar** (padding inferior de 8 filas) y se conserva `frame_crop_bottom_offset = 4` en el SPS unificado. El crop no altera la posición de los MBs ni los `first_mb_in_slice`.
+En 1080p, las filas codificadas 1080..1087 son padding (no visibles). Si la última franja toca el fondo, **se padea la fuente a múltiplo de 16 antes de codificar** (padding inferior de 8 filas) y se conserva `frame_crop_bottom_offset = 4` en el SPS unificado. El crop no altera la posición de los MBs ni los `first_mb_in_slice`.
 
-### 1.3 Ejemplo de costuras `y=128` y `y=192`
+### 1.3 Ejemplo de franjas `--editable 128:64`
 
-| Franja | `y` visible | Altura visible | `mb_y` | `mb_h` | 720p (`mb_w=80`) | 1080p (`mb_w=120`) |
-|---|---:|---:|---:|---:|---:|---:|
-| `top` | 0 | 128 | 0 | 8 | `first_mb=0` | `first_mb=0` |
-| `mid` | 128 | 64 | 8 | 4 | `first_mb=640` | `first_mb=960` |
-| `bot` | 192 | 528 / 888 | 12 | 33 / 56 | `first_mb=960` | `first_mb=1440` |
+| Franja | Rol / slot | `y` | `h` codificada | `mb_y` | `mb_h` | 720p (`mb_w=80`) | 1080p (`mb_w=120`) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `00_buf_0_128` | `buffer` | 0 | 128 | 0 | 8 | `first_mb=0` | `first_mb=0` |
+| `01_edit_128_64` | `editable` / `slot=0` | 128 | 64 | 8 | 4 | `first_mb=640` | `first_mb=960` |
+| `02_buf_192_528` | `buffer` | 192 | 528 (720p) / 896 (1080p) | 12 | 33 / 56 | `first_mb=960` | `first_mb=1440` |
 
 Notas:
 
-- En 1080p `bot` cubre 888 px visibles (192..1079) más 8 px de padding (1080..1087); `mb_h=56`.
+- En 1080p la última franja tiene `h=896` codificados (192..1087), de los cuales 888 son visibles (192..1079) y 8 son padding; `visible_h=888`, `mb_h=56`.
 - `first_mb_in_slice` de cada slice = `mb_y * mb_w`.
-- Las costuras son los bordes superior/inferior de `mid`: `y=128` (entre `top` y `mid`) y `y=192` (entre `mid` y `bot`).
+- Las costuras son los bordes superior/inferior de cada franja editable; con varios rangos `--editable` hay varias franjas editables y buffers intermedios. Cada editable recibe un `slot` consecutivo 0, 1, ... y los buffers no tienen `slot`.
 
 ## 2. Formato en disco tras `h264-stripe prepare`
 
 ```
 <asset_dir>/
-├── manifest.json       # metadatos, geometría, GOP offsets/índices, VBV, checksums
-├── top.h264            # opcional: ausente si stripe_y == 0
-├── mid.h264            # obligatorio (franja editable)
-├── bot.h264            # opcional: ausente si la franja editable llega al fondo
+├── manifest.json       # schema_version 2: geometría, franjas, audio, GOP offsets/índices, checksums
 ├── sps_pps.h264        # SPS/PPS unificado de referencia (Annex B)
-└── audio.aac           # AAC LC ADTS, objetivo 160k, 44100 Hz, estéreo
+├── audio.aac           # AAC LC ADTS, 44.1 kHz, estéreo (copiado, normalizado o silencio)
+└── stripes/
+    ├── 00_buf_0_128.h264
+    ├── 01_edit_128_64.h264
+    └── 02_buf_192_528.h264
 ```
 
-Cada `.h264` de franja es un flujo Annex B con **una slice por frame** (`slices=1`), GOPs cerrados de 48 frames y un IDR al inicio de cada GOP. Las slices de una franja cubren solo sus filas de MB; al ensamblar, el decodificador reconstruye el frame completo con un SPS/PPS que describe la resolución codificada completa.
+Los nombres siguen `stripes/{idx:02}_{tag}_{y}_{h}.h264` (`tag` = `buf` o `edit`), con `idx` secuencial en orden vertical. Cada `.h264` es un flujo Annex B con **una slice por frame** (`slices=1`), GOPs cerrados de 48 frames y un IDR al inicio de cada GOP. Las slices de una franja cubren solo sus filas de MB; al ensamblar, el decodificador reconstruye el frame completo con un SPS/PPS que describe la resolución codificada completa.
 
-### 2.1 `manifest.json`
+### 2.1 `manifest.json` (schema_version 2)
 
-Campos mínimos:
+Campos principales (ejemplo abreviado para 720p con `--editable 128:64 --total-bitrate-kbps 1800`; `gops[].stripes` y `frames` se muestran recortados):
 
 ```json
 {
-  "version": 1,
-  "asset": "example",
-  "source": "fixtures/norm_720p_10s.mp4",
-  "resolution": {
-    "logical_w": 1280, "logical_h": 720,
-    "coded_w": 1280, "coded_h": 720,
-    "crop": {"left": 0, "right": 0, "top": 0, "bottom": 0},
-    "crop_sps": {"left": 0, "right": 0, "top": 0, "bottom": 0}
-  },
-  "mb": {"mb_w": 80, "mb_h": 45},
-  "video": {
-    "fps": "24/1", "gop": 48, "gop_seconds": 2,
-    "codec": "h264", "profile": "high", "level_idc": 32, "pix_fmt": "yuv420p",
-    "chroma_format_idc": 1, "poc_type": 2,
-    "bframes": 0, "refs": 1, "weightp": 0, "weightb": 0, "mbtree": 0,
-    "scenecut": 0, "keyint": 48, "min_keyint": 48, "open_gop": 0,
-    "cabac": 1, "slices_per_stripe": 1, "deblock_mode": "idc2"
-  },
-  "stripes": {
-    "top": {"file": "top.h264", "y": 0, "h": 128, "mb_y": 0, "mb_h": 8, "first_mb": 0},
-    "mid": {"file": "mid.h264", "y": 128, "h": 64, "mb_y": 8, "mb_h": 4, "first_mb": 640},
-    "bot": {"file": "bot.h264", "y": 192, "h": 528, "mb_y": 12, "mb_h": 33, "first_mb": 960}
-  },
-  "unified_sps_pps": {"file": "sps_pps.h264", "sps_id": 0, "pps_id": 0, "pic_init_qp_minus26": 0},
-  "audio": {"file": "audio.aac", "codec": "aac", "profile": "lc", "bitrate_target": "160k", "sample_rate": 44100, "channels": 2, "format": "adts"},
-  "gops": [
-    {
-      "index": 0, "start_frame": 0, "frame_count": 48, "keyframe": true,
-      "stripes": {
-        "top": {"offset": 0, "length": 12345, "frame_offsets": [0, 100, 200], "frame_lengths": [100, 100, 9999]},
-        "mid": {"offset": 0, "length": 23456, "frame_offsets": [0, 100], "frame_lengths": [100, 9999]},
-        "bot": {"offset": 0, "length": 34567, "frame_offsets": [0, 100], "frame_lengths": [100, 9999]}
-      }
-    }
+  "schema_version": 2,
+  "version": 2,
+  "source": "entrada.mp4",
+  "width": 1280, "height": 720,
+  "logical_w": 1280, "logical_h": 720,
+  "coded_w": 1280, "coded_h": 720,
+  "mb_w": 80, "mb_h": 45,
+  "crop_left": 0, "crop_right": 0, "crop_top": 0, "crop_bottom": 0,
+  "fps": 24, "gop": 48,
+  "stripe_y": 128, "stripe_h": 64,
+  "deblock_idc": 2,
+  "total_video_kbps": 1800,
+  "editable_weight": 1.0,
+  "audio": {"file": "audio.aac", "codec": "aac-lc", "sample_rate": 44100, "channels": 2, "bitrate_kbps": 160},
+  "preset": "medium", "crf": null, "bitrate_kbps": 1800,
+  "level": "3.2", "profile": "high",
+  "encoder": "ffmpeg", "strict_vertical_bounds": false,
+  "frame_count": 240,
+  "stripes": [
+    {"id": "00_buf_0_128", "role": "buffer", "y": 0, "h": 128, "file": "stripes/00_buf_0_128.h264", "bitrate_kbps": 320, "visible_h": 128, "mb_y": 0, "mb_h": 8, "first_mb": 0},
+    {"id": "01_edit_128_64", "role": "editable", "y": 128, "h": 64, "file": "stripes/01_edit_128_64.h264", "bitrate_kbps": 160, "visible_h": 64, "mb_y": 8, "mb_h": 4, "first_mb": 640, "slot": 0},
+    {"id": "02_buf_192_528", "role": "buffer", "y": 192, "h": 528, "file": "stripes/02_buf_192_528.h264", "bitrate_kbps": 1320, "visible_h": 528, "mb_y": 12, "mb_h": 33, "first_mb": 960}
   ],
-  "vbv": {"maxrate_bps": 6000000, "bufsize_bits": 6000000, "per_stripe_budget": {}, "combined_budget_bps": 6000000},
-  "checksums": {"top.h264": "sha256:...", "mid.h264": "sha256:...", "bot.h264": "sha256:...", "audio.aac": "sha256:..."}
+  "gops": [
+    {"index": 0, "start_frame": 0, "frame_count": 48, "stripes": [
+      {"name": "00_buf_0_128", "frames": [{"offset": 4, "length": 123, "key": true}]}
+    ]}
+  ],
+  "checksums": {"stripes/00_buf_0_128.h264": "sha256:...", "audio.aac": "sha256:..."}
 }
 ```
 
-`frame_offsets`/`frame_lengths` son relativos al archivo de la franja y describen cada frame dentro del GOP (longitud del intervalo Annex B, incluyendo start code). El índice por GOP permite acceder directamente al rango de bytes de un frame sin recorrer todo el archivo. `gops` debe cubrir todos los frames; los offsets son la fuente de verdad para el splice.
+`gops[].stripes[].frames` contiene `{offset, length, key}` relativos al archivo de la franja y describen cada frame dentro del GOP (longitud del intervalo Annex B, incluyendo start code). `gops` debe cubrir todos los frames; los offsets son la fuente de verdad para el splice. `checksums` es un mapa `ruta_relativa -> "sha256:..."` de todas las franjas, `sps_pps.h264` y `audio.aac`. `encoder` guarda `ffmpeg` o `x264-patched`, con `strict_vertical_bounds` y hashes de binario/parche/commit cuando aplica.
+
+Compatibilidad v1: si falta `schema_version`, el loader asume 1 (aunque `version` sea 2); lee `logical_w`/`logical_h` y `stripes` como array con `name` (`top`/`mid`/`bot`), deriva `role` (`mid` editable, resto buffer), `id` del nombre, `h` de `mb_h*16` si falta, aplica el bitrate global a la editable y asigna slot ordinal 0; `audio` y `encoder` son opcionales (`encoder` ausente = `ffmpeg`, `strict_vertical_bounds=false`). `prepare` siempre escribe v2.
 
 ### 2.2 `sps_pps.h264`
 
@@ -106,15 +101,15 @@ SPS y PPS unificados de referencia, en Annex B:
 - PPS con `entropy_coding_mode_flag=1` (CABAC), `pic_init_qp_minus26` de referencia, `deblocking_filter_control_present_flag=1`, `transform_8x8_mode_flag` y demás flags compatibles con las piezas.
 - Un único `sps_id`/`pps_id` (normalmente 0). Las slices reescritas referencian este PPS.
 
-El preparador debe **validar** que las SPS/PPS de las tres piezas son compatibles salvo geometría (dimensiones/crop) y offsets de PPS; si no, aborta con error explícito.
+El preparador **valida** que las SPS/PPS de todas las piezas son compatibles salvo geometría (dimensiones/crop) y offsets de PPS; si no, aborta con error explícito.
 
-### 2.3 `audio.aac`
+### 2.3 `audio.aac` y normalización
 
-AAC LC en ADTS, estéreo, 44100 Hz, codificador con objetivo 160 kb/s. La duración debe alinearse con los frames de vídeo (la cola de un GOP puede requerir silencio/recorte para el último GOP; se documenta la duración real).
+AAC LC en ADTS, estéreo, 44100 Hz, objetivo 160 kb/s. Si el audio de entrada ya es AAC-LC a 44.1 kHz estéreo se copia sin recodificar; si no coincide se recodifica (en la misma pasada FFmpeg que normaliza vídeo si el vídeo también lo necesita, o en una pasada solo de audio); si no hay audio se genera silencio AAC-LC con duración `frame_count / fps`. El vídeo se normaliza a `fps=24`/`yuv420p` solo si no coincide. La duración debe alinearse con los frames de vídeo.
 
 ## 3. Parámetros uniformes de codificación
 
-Las tres piezas deben compartir los mismos parámetros (salvo altura y `level_idc` si el nivel lo exige; se documenta el nivel por asset):
+Todas las piezas (buffers y editables) deben compartir los mismos parámetros (salvo altura, y `level_idc` si el nivel lo exige; se documenta el nivel por asset):
 
 | Parámetro | Valor obligatorio |
 |---|---|
@@ -128,7 +123,8 @@ Las tres piezas deben compartir los mismos parámetros (salvo altura y `level_id
 | Entropía | `cabac=1` |
 | MB-tree | `mbtree=0` |
 | Slices | `slices=1` por pieza/frame |
-| Deblocking | Encodificado con deblocking activo; al reescribir cabecera se usa `disable_deblocking_filter_idc=2` (off solo en bordes de slice), preservando `slice_alpha_c0_offset_div2` y `slice_beta_offset_div2`. Flag `--no-deblock` codifica y reescribe con `idc=1` (off total) para comparar. |
+| Deblocking | Encodificado con deblocking activo; al reescribir cabecera se usa `disable_deblocking_filter_idc=2` (off solo en bordes de slice), preservando `slice_alpha_c0_offset_div2` y `slice_beta_offset_div2`. `prepare --deblock off` codifica con `no-deblock=1` y cabecera `idc=1` para comparar. |
+| Bitrate por franja | `bitrate_kbps` del manifiesto, repartido por filas de 16 px desde `total_video_kbps` con `editable_weight`; suma exacta (ver `docs/STANDARD_ASSET.md`). |
 | POC | El `poc_type` debe coincidir entre piezas (con `bf=0`, `x264` produce típicamente POC tipo 2; ver §5). |
 | Transform 8x8 / PPS | Flags compatibles entre piezas y PPS unificado |
 
@@ -138,19 +134,19 @@ Comando de referencia usado para fixtures (x264 vía FFmpeg):
 -x264-params "keyint=48:min-keyint=48:scenecut=0:open-gop=0:bframes=0:ref=1:weightp=0:weightb=0:mbtree=0:slices=1:cabac=1"
 ```
 
-### 3.1 Deblocking `idc=2` vs `--no-deblock` (`idc=1`)
+### 3.1 Deblocking `idc=2` vs `--deblock off` (`idc=1`)
 
-- **Modo por defecto (`idc=2`):** el encoder codifica la pieza como imagen independiente con deblocking activo dentro de sus MBs. Como el borde externo de la pieza es borde de imagen para el encoder, no se filtra; al decodificar el frame combinado, `idc=2` desactiva el filtro en el borde de slice, de modo que `top`/`mid`/`bot` no se contaminan en la costura. Los offsets `alpha/beta` se conservan en la cabecera reescrita (`idc != 1`).
-- **Modo `--no-deblock` (`idc=1`):** el encoder debe desactivar también el deblocking interno (`--no-deblock` / `no-deblock` en x264) y la cabecera reescrita usa `idc=1`; si el encoder filtró y el decoder no (o viceversa), las referencias divergen. Se usa solo como comparación controlada.
+- **Modo por defecto (`idc=2`):** el encoder codifica la pieza como imagen independiente con deblocking activo dentro de sus MBs. Como el borde externo de la pieza es borde de imagen para el encoder, no se filtra; al decodificar el frame combinado, `idc=2` desactiva el filtro en el borde de slice, de modo que las franjas no se contaminan en la costura. Los offsets `alpha/beta` se conservan en la cabecera reescrita (`idc != 1`).
+- **Modo `--deblock off` en `prepare` / `--no-deblock` en `splice` (`idc=1`):** el encoder desactiva también el deblocking interno (`no-deblock=1` en x264) y la cabecera reescrita usa `idc=1`; si el encoder filtró y el decoder no (o viceversa), las referencias divergen. Se usa solo como comparación controlada.
 
 ## 4. Geometría de slices y ensamblado del frame
 
 Para cada frame `n` del GOP `g`:
 
-1. Leer de `manifest.json` el rango de bytes del frame en cada pieza (`top`, `mid`, `bot`).
+1. Leer de `manifest.json` el rango de bytes del frame en cada franja (`stripes[]` en orden vertical, buffers y editables).
 2. Parsear cada NAL de slice (Annex B, tipo 1 o 5; `nal_ref_idc` incluido).
 3. Extraer y reescribir su `slice_header` para apuntar a la geometría global y al PPS unificado (ver §5).
-4. Concatenar las slices en orden de barrido `top → mid → bot` dentro del mismo access unit.
+4. Concatenar las slices en orden de barrido vertical de franjas dentro del mismo access unit.
 5. Anteponer `sps_pps.h264` al inicio del stream y, por robustez, antes de cada IDR (configurable).
 
 No se incluyen SPS/PPS/SEI/AUD propios de cada pieza (se descartan o se normalizan); el AUD/SEI global, si existe, se emite una sola vez por access unit desde una fuente única.
@@ -209,46 +205,47 @@ Antes de empalmar, el rewriter debe comprobar y rechazar explícitamente:
 - `deblocking_filter_control_present_flag != 1` cuando se requiera `idc=2`.
 - PPS/SPS con `pps_id`/`sps_id` no unificables o flags de alto perfil (8x8 transform, scaling matrices) inconsistentes.
 
-## 6. Contrato del motor de edición sobre `mid`
+## 6. Contrato del motor de edición sobre franjas editables
 
 ### 6.1 Entrada/salida
 
-- El motor recibe **solo la franja `mid`** decodificada a YUV420p en memoria, frame a frame (o en bloques de 2 s = 48 frames con buffer de atraso permitido).
-- Layout de un frame `mid`: plano Y de `W × h_mid`; planos U y V de `(W/2) × (h_mid/2)` (asumiendo `W`, `h_mid` pares; si no, se aplica el redondeo de 4:2:0 documentado).
-- `region` se expresa en píxeles lógicos relativos a `mid`: `(x, y, w, h)`, con `0 <= x < x+w <= W` y `0 <= y < y+h <= h_mid`. Para croma, la región efectiva se redondea a coordenadas pares (hacia fuera) para no dejar bordes sin actualizar.
-- El motor pinta texto/patrón **solo dentro de `region`**; los píxeles de `mid` fuera de `region` no se modifican intencionadamente. El proceso de recodificación de `mid` puede cambiar la calidad de toda la franja, pero nunca la geometría ni las franjas `top`/`bot`.
-- `top` y `bot` **no se decodifican ni recodifican** en el splice; se copian del disco.
+- El motor recibe **solo las franjas editables** decodificadas a YUV420p en memoria, frame a frame (o en bloques de 2 s = 48 frames con buffer de atraso permitido). Las franjas `buffer` no se decodifican ni recodifican.
+- Layout de un frame editable: plano Y de `W × h_vis`; planos U y V de `(W/2) × (h_vis/2)` (asumiendo `W`, `h_vis` pares).
+- En modo slots, `--slot-box <idx:x:w>` define el recorte horizontal estricto `[x, x+w)` relativo al ancho del vídeo, con altura `h_vis`; por defecto `x=0, w=W`. En modo legacy, `region` se expresa en píxeles lógicos relativos a la franja editable: `(x, y, w, h)`.
+- El motor pinta texto/patrón **solo dentro de la caja/región**; los píxeles fuera no se modifican intencionadamente. El proceso de recodificación puede cambiar la calidad de toda la franja editable, pero nunca la geometría ni las franjas `buffer`.
+- Las franjas `buffer` **no se decodifican ni recodifican** en el splice; se copian del disco.
 
 ### 6.2 Procesamiento por frame o en bloques de 2 s
 
-- **Por frame:** menor latencia; requiere recodificar `mid` frame a frame con estado de referencia GOP (o usar un encoder de streaming que mantenga el GOP).
-- **Por bloques de 2 s (48 frames):** modo recomendado para preparar/splicar: se decodifica `mid` del GOP, se aplica overlay en cada frame, se recodifica `mid` completo con los mismos parámetros uniformes y GOP alineado, y se empalma con `top`/`bot` ya preparados. Buffer de atraso permitido: hasta 2 s.
-- **Memoria:** un frame `mid` 1080p (1920×64 visible, 4:2:0) ocupa ~184 KB; 48 frames ~8.8 MB. Un GOP completo 1080p YUV420p ocuparía ~142 MiB y **no debe bufferizarse**; por eso el buffer se limita a `mid` o a streaming por frame.
+- **Por frame:** menor latencia; requiere recodificar la franja editable frame a frame con estado de referencia GOP (o usar un encoder de streaming que mantenga el GOP).
+- **Por bloques de 2 s (48 frames):** modo recomendado para preparar/splicar: se decodifica la franja editable del GOP, se aplica overlay en cada frame, se recodifica completa con los mismos parámetros uniformes y GOP alineado, y se empalma con los buffers ya preparados. Buffer de atraso permitido: hasta 2 s.
+- **Memoria:** un frame editable 1080p (1920×64 visible, 4:2:0) ocupa ~184 KB; 48 frames ~8.8 MB. Un GOP completo 1080p YUV420p ocuparía ~142 MiB y **no debe bufferizarse**; por eso el buffer se limita a franjas editables o a streaming por frame.
 
-### 6.3 Recodificación de `mid`
+### 6.3 Recodificación de franjas editables
 
-El encoder de `mid` (vía `ffmpeg`/`libx264` o wrapper externo) debe usar exactamente los mismos parámetros uniformes de §3, mismo `fps`, `gop`, perfil, nivel, `bf=0`, `ref=1`, deblocking coherente y, si es posible, la misma política de QP/bitrate que en `prepare`, para que el PPS unificado y la reescritura de cabeceras sigan siendo válidos. El bitstream resultante de `mid` se pasa por el rewriter Rust (§5) antes de ensamblar.
+El encoder de cada franja editable (vía `ffmpeg`/`libx264` o `x264-patched`) debe usar exactamente los mismos parámetros uniformes de §3, mismo `fps`, `gop`, perfil, nivel, `bf=0`, `ref=1`, deblocking coherente y el `bitrate_kbps` del manifiesto, para que el PPS unificado y la reescritura de cabeceras sigan siendo válidos. El bitstream resultante se pasa por el rewriter Rust (§5) antes de ensamblar.
 
-### 6.4 Texto dinámico y `{rand10}`
+### 6.4 Texto, slots, fuentes y marquee
 
-- Las plantillas de texto admiten `{chunk}` (índice global 1-based), `{loop}` (1-based), `{time}` (`MM:SS`) y `{rand10}`.
-- `{rand10}` produce exactamente 10 caracteres del alfabeto `A-Z0-9` mediante un PRNG splitmix64 propio, sin dependencias externas. `--rand-seed <u64>` fija una secuencia reproducible; sin semilla se siembra con reloj+PID.
-- Cada chunk global consume una cadena nueva, también al repetir con `--loop`. La presencia de `{rand10}` fuerza la expansión por chunk y el camino de streaming aunque `--dynamic-text` esté desactivado.
+- `--slot <idx:texto>` es repetible y asocia texto al `slot` de una franja editable (en v2, campo `slot`; en v1, ordinal editable). Se divide por el primer `:`. Sin `--slot` se conserva el modo legacy `--text`/`--region`/`--mode`; `--slot` no es compatible con `--mode blink`, `--text` ni `--region`.
+- Las plantillas admiten `{chunk}` (índice global 1-based), `{loop}` (1-based), `{time}` (`MM:SS`) y `{rand10}`. `{rand10}` produce exactamente 10 caracteres `A-Z0-9` con un PRNG splitmix64 propio; `--rand-seed <u64>` lo hace reproducible y sin semilla se siembra con reloj+PID. Cada chunk global consume una cadena nueva, también con `--loop`; la presencia de `{rand10}` fuerza la expansión por chunk y el camino de streaming aunque no se pase `--dynamic-text`.
+- `--font <ruta.ttf|otf>` es repetible y usa `fontdue` (Rust puro) en orden para elegir por glifo la primera fuente que lo contenga, con fallback a `?`; sin `--font` se usa el bitmap ASCII 8x16 (`font8x16`) con `·` y `?` para desconocidos. `--text-outline` añade contorno oscuro de 1 px y `--text-bg opaque|transparent` controla la caja de fondo.
+- `--marquee-hold-ms` (defecto 3000) y `--marquee-speed-px` (defecto 2, > 0) controlan el desplazamiento cuando el texto no cabe en la caja: hold inicial/final, scroll derecha→izquierda y ciclo repetido. La pausa se convierte a frames con techo (`ceil(hold_ms * fps / 1000)`). El offset se calcula con el **frame global de salida** (`loop_idx * frame_count + asset_frame_start + fi`), por lo que no se reinicia por chunk ni por `--loop`.
 
 ## 7. Salida y empaquetado
 
-1. **Flujo H.264 Annex B** por `stdout` o archivo `.h264`: SPS/PPS unificado + slices ensambladas en orden `top → mid → bot` para cada frame; audio AAC separado o multiplexado según el modo elegido.
+1. **Flujo H.264 Annex B** por `stdout` o archivo `.h264`: SPS/PPS unificado + slices ensambladas en orden vertical de franjas (buffers y editables) para cada frame; audio AAC separado o multiplexado según el modo elegido.
 2. **Remux final opcional sin recodificar:** `ffmpeg -c:v copy -c:a copy` a `.flv`, `.mp4` o `.ts`; para RTMP, `ffmpeg -c copy -f flv rtmp://...` (o salida directa si el cliente RTMP soporta Annex B). FFmpeg construye `avcC`/extradata y timestamps a partir de SPS/PPS y del flujo Annex B; no se recodifica vídeo ni audio.
 3. **Timestamps:** 24 fps constantes (`1/24`); los GOPs de 48 frames = 2 s; el remux debe preservar la cadencia y la alineación audio/vídeo.
-4. **VBV/bitrate:** cada pieza se codifica con presupuesto VBV acotado (CBR o VBR con `maxrate`/`bufsize`); el manifiesto registra el presupuesto por franja y el combinado, y los tests deben validar el flujo final (la suma de VBVs por franja no garantiza automáticamente el VBV del flujo combinado).
+4. **Bitrate por franja:** cada pieza se codifica con el `bitrate_kbps` asignado por el reparto exacto del manifiesto (`total_video_kbps` repartido por filas de 16 px con `editable_weight`); el manifiesto registra el total y el bitrate de cada franja, y los tests deben validar el flujo final.
 5. **Muxer Rust y `--loop-audio`:** `--mux-engine rust` escribe FLV/RTMP en proceso con audio ADTS opcional. `--loop-audio` es opt-in y solo válido con muxer Rust y audio: al EOF ADTS hace seek al inicio del mismo archivo, valida que la `AudioSpecificConfig` coincida, no reemite `AACPacketType=0`, mantiene `next_audio_frame_idx` y DTS globales monótonos y respeta el límite de duración total del vídeo; por defecto está desactivado y sin él el comportamiento no cambia. Ejemplo de granularidad a 44.1 kHz: 431 tramas × 1024 / 44100 ≈ 10.0078 s (no es una duración obligatoria de todos los assets). La salida FLV local con muxer Rust no aplica pacing; RTMP con muxer Rust aplica pacing por defecto (`--no-pacing` lo desactiva).
 
 ## 8. Presupuesto de recursos (objetivos a validar)
 
 - Binario Rust estático `musl`, sin dependencias C para el bitstream (RBSP/EBSP/Exp-Golomb/cabecera en Rust puro).
-- La codificación/decodificación de `mid`, el remux y el audio pueden delegarse a `ffmpeg`/`libx264` como proceso externo; el presupuesto de 128 MB incluye el proceso `h264-stripe` y, si aplica, el hijo `ffmpeg` medido en los benchmarks.
-- Objetivos iniciales de la Ruta 1 (a confirmar en `03-tests-and-benchmarks.md`): memoria pico del splice ≤ 96 MB RSS en 1 vCPU, flujo 720p ≥ 24 fps (tiempo real) y overhead de disco de las tres piezas + audio frente a un MP4 completo ≤ 2×.
+- La codificación/decodificación de franjas editables, el remux y el audio pueden delegarse a `ffmpeg`/`libx264` como proceso externo; el presupuesto de 128 MB incluye el proceso `h264-stripe` y, si aplica, el hijo `ffmpeg` medido en los benchmarks.
+- Objetivos iniciales de la Ruta 1 (a confirmar en `03-tests-and-benchmarks.md`): memoria pico del splice ≤ 96 MB RSS en 1 vCPU, flujo 720p ≥ 24 fps (tiempo real) y overhead de disco de las piezas + audio frente a un MP4 completo ≤ 2×.
 
 ## 9. Limitación conocida de la Ruta 1
 
-Cada pieza se codifica como imagen independiente de altura `h_stripe`. Al decodificar el frame combinado, un vector de movimiento vertical de una slice de `top` cerca de su borde inferior podría referenciar filas que en el frame completo pertenecen a `mid` (o requerir interpolación sub-píxel de 6 taps que cruza la costura), mientras el encoder de la pieza las obtuvo por extensión de borde de su propia imagen. Si `mid` cambia, esa predicción cambia y el error puede propagarse por los P-frames del GOP hacia `top`. El mismo riesgo existe en el borde superior de `bot`. Los tests de aislamiento de costura (`03-tests-and-benchmarks.md`) cuantifican este efecto; si aparece drift fuera del margen de 4 px, se activa la Ruta 2 (`04-route2-fallback-plan.md`).
+Cada pieza se codifica como imagen independiente de altura `h_stripe`. Al decodificar el frame combinado, un vector de movimiento vertical de una slice de una franja `buffer` cerca de su borde inferior podría referenciar filas que en el frame completo pertenecen a una franja editable vecina (o requerir interpolación sub-píxel de 6 taps que cruza la costura), mientras el encoder de la pieza las obtuvo por extensión de borde de su propia imagen. Si la franja editable cambia, esa predicción cambia y el error puede propagarse por los P-frames del GOP hacia la franja `buffer`. El mismo riesgo existe en el borde superior de un buffer inferior. Los tests de aislamiento de costura (`03-tests-and-benchmarks.md`) cuantifican este efecto; si aparece drift fuera del margen de 4 px, se activa la Ruta 2 (`04-route2-fallback-plan.md`).

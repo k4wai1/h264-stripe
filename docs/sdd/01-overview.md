@@ -4,11 +4,11 @@
 - **Licencia:** GPL-3.0-or-later (texto en `LICENSE`)
 - **Lenguaje:** Rust, orientado a binario estático `x86_64-unknown-linux-musl`
 - **Presupuesto objetivo:** 1 vCPU, 128 MB RAM, Linux
-- **Fase actual:** implementación Rust operativa (Ruta 1 y Ruta 2 con `x264 --strict-vertical-bounds`; ver `05` y `06`).
+- **Fase actual:** implementación Rust operativa (Ruta 1 y Ruta 2 con `x264 --strict-vertical-bounds`; ver `05` y `06`), con asset estándar v2 de N franjas (`buffer`/`editable`), slots con fuentes `fontdue` y marquee persistente.
 
 ## 1. Propósito y alcance
 
-`h264-stripe` es una herramienta de código abierto para **preparar, editar y empalmar (splice) vídeo H.264 por franjas horizontales** sin recodificar las franjas que no cambian. El caso de uso principal es generar un flujo de vídeo en tiempo real hacia YouTube/RTMP (H.264 + AAC) donde una franja central (`mid`) se recalcula localmente para pintar texto o patrones, mientras las franjas superior (`top`) e inferior (`bot`) permanecen intactas byte a byte en disco.
+`h264-stripe` es una herramienta de código abierto para **preparar, editar y empalmar (splice) vídeo H.264 por franjas horizontales** sin recodificar las franjas que no cambian. El caso de uso principal es generar un flujo de vídeo en tiempo real hacia YouTube/RTMP (H.264 + AAC) donde una o varias franjas editables se recalculan localmente para pintar texto, mientras las franjas `buffer` permanecen intactas byte a byte en disco.
 
 El objetivo de la Fase 1 fue fijar el diseño, los fixtures y los criterios de aceptación antes de escribir Rust. La **Ruta 1** (sin parchear `x264`) y la **Ruta 2** (parche mínimo en `x264` con `--strict-vertical-bounds`, ver `06-route2-implementation.md`) están implementadas.
 
@@ -16,8 +16,8 @@ El objetivo de la Fase 1 fue fijar el diseño, los fixtures y los criterios de a
 
 - Librería Rust + CLI `h264-stripe`.
 - Lectura/escritura de bitstream H.264 Annex B en Rust puro (sin dependencias C pesadas para el bitstream): RBSP↔EBSP, Exp-Golomb, SPS/PPS y reescritura de `slice_header`.
-- Preparación offline de un asset en tres franjas codificadas (`top`, `mid`, `bot`) con manifiesto y offsets por GOP.
-- Motor de edición sobre la franja `mid` (YUV420p en memoria) limitado a una `region` lógica.
+- Preparación offline de un asset v2 de N franjas (`buffer`/`editable`, configurables con `--editable`) con manifiesto `schema_version: 2`, audio AAC-LC y offsets por GOP.
+- Motor de edición sobre las franjas editables (YUV420p en memoria): slots múltiples con texto, cajas `--slot-box` de recorte estricto, fuentes TTF/OTF con `fontdue` (fallback bitmap ASCII 8x16) y marquee persistente; se conserva el modo legacy `--text`/`--region`/`--mode`.
 - Ensamblado/splice por GOP de 2 s (48 frames a 24 fps), salida H.264 Annex B por stdout/archivo y remux opcional con `ffmpeg -c copy` a FLV/MP4/TS para RTMP.
 - Benchmarks reproducibles frente a FFmpeg puro.
 
@@ -27,6 +27,7 @@ El objetivo de la Fase 1 fue fijar el diseño, los fixtures y los criterios de a
 - No incluye lógica de YouTube chat, catálogo de canciones, modos horarios ni interfaz web.
 - No se parchea `x264` en la Ruta 1.
 - No se soportan perfiles/formatos distintos de H.264 High `yuv420p` progresivo con CABAC y sin B-frames en el flujo principal.
+- No se emite a YouTube ni se gestionan credenciales/secretos en este repositorio; el estándar del asset v2 está en `docs/STANDARD_ASSET.md`.
 - No se implementa todavía la integración con `heart-radio`; solo se deja preparada la separación librería/CLI.
 
 ## 2. Desacoplamiento total respecto a `heart-radio`
@@ -46,16 +47,16 @@ Una `stripe` es una **banda horizontal de ancho completo** cuya altura está ali
 
 - La geometría se define en filas de macrobloque: `mb_y` y `mb_h`.
 - `first_mb_in_slice` de cada pieza se reescribe a `mb_w * mb_y` al empalmar.
-- Las franjas `top` y `bot` nunca se editan ni se recodifican durante el splice; solo se copian sus NALs.
-- La franja `mid` es la única editable y se recodifica cuando hay cambios en su `region`.
+- Cada franja tiene rol `buffer` (nunca se edita ni recodifica; se copian sus NALs) o `editable` (se decodifica, se pinta su slot y se recodifica). `prepare` genera buffers en los huecos entre rangos editables.
+- Cada franja editable tiene un `slot` secuencial (0, 1, ...) en el manifiesto v2; es el índice de `--slot`/`--slot-box`. Los manifiestos v1 (`top`/`mid`/`bot`) se siguen leyendo, mapeando `mid` a editable.
 
-### 3.2 `region` (sub-rectángulo lógico editable)
+### 3.2 `region` y `slot-box` (sub-rectángulos lógicos editables)
 
-Una `region` es un sub-rectángulo lógico dentro de `mid`, expresado en coordenadas relativas a la esquina superior izquierda de `mid`: `(x, y, w, h)` en píxeles lógicos. Es la unidad sobre la que el motor de overlay pinta texto o patrones.
+Una `region` (modo legacy) o una caja de slot (`--slot-box idx:x:w`) es un sub-rectángulo lógico dentro de una franja editable. La `region` usa coordenadas relativas a la esquina superior izquierda de la franja; la caja de slot es un recorte horizontal estricto `[x, x+w)` relativo al ancho del vídeo que cubre la altura visible de la franja.
 
-- `region` no necesita estar alineada a 16 px; el motor debe respetar los límites de `mid` y el submuestreo 4:2:0 para croma.
-- Editar `region` implica recodificar la franja `mid` completa (para mantener referencias y GOP coherentes), pero **nunca** las franjas `top`/`bot`.
-- El contrato del motor garantiza que solo se modifican píxeles dentro de `region` (más el redondeo croma necesario en los bordes).
+- No es necesario alinear a 16 px; el motor respeta los límites de la franja y el submuestreo 4:2:0 para croma.
+- Editar una franja editable implica recodificarla completa (para mantener referencias y GOP coherentes), pero **nunca** las franjas `buffer`.
+- El contrato del motor garantiza que solo se modifican píxeles dentro de la región/caja (más el redondeo croma necesario en los bordes).
 
 ## 4. Objetivo de streaming
 
@@ -69,8 +70,8 @@ El flujo de salida debe ser compatible con YouTube/RTMP:
 | GOP | Fijo de 48 frames = 2 s, GOP cerrado, IDR al inicio |
 | B-frames | 0 |
 | Referencias | 1 (`ref=1`) |
-| Control de tasa | CBR o VBR con VBV acotado; presupuesto por franja y total documentado en `manifest.json` |
-| Costuras | Sin artefactos visibles ni drift en `top`/`bot` al cambiar `mid` |
+| Control de tasa | Bitrate total de vídeo repartido por filas de 16 px con `editable_weight`; presupuesto exacto por franja y total en `manifest.json` |
+| Costuras | Sin artefactos visibles ni drift en franjas `buffer` al cambiar una franja editable |
 | Audio | AAC LC, objetivo 160 kb/s, 44100 Hz, estéreo |
 | Empaquetado | H.264 Annex B (stdout/archivo) + AAC ADTS; remux opcional a FLV/MP4/TS; listo para RTMP |
 
@@ -89,11 +90,13 @@ Casos del proyecto:
 | 1280x720 | 80 × 45 | 1280x720 | ninguno |
 | 1920x1080 | 120 × 68 | 1920x1088 | `frame_crop_bottom_offset = 4` unidades = 8 px (4:2:0, unidad 2 px) |
 
-Para las costuras de ejemplo `y=128` y `y=192` (múltiplos de 16):
+Ejemplo de asset 720p con `--editable 128:64` (franjas `buffer`/`editable`/`buffer`):
 
-- `top`: `y=0`, `h=128` (8 filas de MB).
-- `mid`: `y=128`, `h=64` (4 filas de MB); `first_mb_in_slice = 8 * mb_w`.
-- `bot`: `y=192` hasta el fondo (33 filas de MB en 720p; 56 filas en 1080p, incluyendo las 8 filas de padding que el SPS recorta).
+- `00_buf_0_128`: `y=0`, `h=128` (8 filas de MB), rol `buffer`.
+- `01_edit_128_64`: `y=128`, `h=64` (4 filas de MB), rol `editable`, `slot=0`; `first_mb_in_slice = 8 * mb_w`.
+- `02_buf_192_528`: `y=192` hasta el fondo (33 filas de MB en 720p; 56 filas en 1080p, incluyendo las 8 filas de padding que el SPS recorta), rol `buffer`.
+
+En general `--editable y:h[,y:h...]` acepta varios rangos (múltiplos de 16, ordenados, sin solape); el reparto de bitrate se hace por filas de 16 px (`45` filas en 720p, `68` en 1080p codificado 1088) y la suma de `bitrate_kbps` de las franjas es exacta al `total_video_kbps`.
 
 ## 6. Fixtures consolidados
 
@@ -112,13 +115,18 @@ El repositorio actual ya incluye `Cargo.toml`, `src/` y `scripts/`; la estructur
 ```
 .
 ├── LICENSE                  # GPL-3.0-or-later
+├── README.md                # entrada breve y enlaces
 ├── .gitignore               # ignora fixtures/ y /target/
-├── docs/sdd/
-│   ├── 01-overview.md
-│   ├── 02-route1-architecture.md
-│   ├── 03-tests-and-benchmarks.md
-│   ├── 04-route2-fallback-plan.md
-│   └── 05-roadmap-and-cli.md
+├── docs/
+│   ├── STANDARD_ASSET.md    # estándar del asset v2, normalización, slots y marquee
+│   └── sdd/
+│       ├── 01-overview.md
+│       ├── 02-route1-architecture.md
+│       ├── 03-tests-and-benchmarks.md
+│       ├── 04-route2-fallback-plan.md
+│       ├── 05-roadmap-and-cli.md
+│       └── 06-route2-implementation.md
+├── skills/h264-stripe-asset/SKILL.md  # procedimiento operativo de asset v2
 ├── scripts/gen_fixtures.sh
 ├── fixtures/                # local, no versionado
 │   ├── raw/
@@ -134,8 +142,8 @@ La estructura de módulos Rust vigente está en `05-roadmap-and-cli.md`.
 
 ## 8. Decisiones y riesgos principales
 
-1. **Ruta 1 primero:** codificar cada franja con `x264` sin parchear y reescribir cabeceras de slice en Rust puro. La incógnita es si los vectores de movimiento verticales de `top`/`bot` cruzan la costura y referencian píxeles de `mid`, causando drift al editar `mid`. Los tests de costura con el clip de estrés lo medirán.
-2. **Costura con deblocking `idc=2`:** desactivar el filtro solo en bordes de slice para que el decodificador no mezcle píxeles entre franjas; se comparará contra `--no-deblock` (`idc=1`).
-3. **Sin buffer de GOP completo:** 48 frames YUV420p 1080p ocupan ~142 MiB, por encima de 128 MB. Se trabaja por frame o con buffer acotado solo de la franja `mid` (~9 MB para 48 frames a 1080p).
-4. **VBV por franja ≠ VBV total:** el manifiesto registrará presupuestos por franja y combinados; los benchmarks medirán el flujo final.
-5. **Criterio estricto para Ruta 2:** cualquier error de sintaxis/decodificación o cualquier diferencia propagada en `top`/`bot` fuera del margen de 4 px de la costura activa los criterios de `04-route2-fallback-plan.md`.
+1. **Ruta 1 primero:** codificar cada franja con `x264` sin parchear y reescribir cabeceras de slice en Rust puro. La incógnita es si los vectores de movimiento verticales de las franjas `buffer` cruzan la costura y referencian píxeles de una franja editable, causando drift al editarla. Los tests de costura con el clip de estrés lo medirán.
+2. **Costura con deblocking `idc=2`:** desactivar el filtro solo en bordes de slice para que el decodificador no mezcle píxeles entre franjas; se comparará contra `--deblock off`/`--no-deblock` (`idc=1`).
+3. **Sin buffer de GOP completo:** 48 frames YUV420p 1080p ocupan ~142 MiB, por encima de 128 MB. Se trabaja por frame o con buffer acotado solo de las franjas editables (~9 MB para 48 frames a 1080p).
+4. **Presupuesto por franja:** el manifiesto registra `total_video_kbps` y el `bitrate_kbps` exacto de cada franja; los benchmarks medirán el flujo final.
+5. **Criterio estricto para Ruta 2:** cualquier error de sintaxis/decodificación o cualquier diferencia propagada en franjas `buffer` fuera del margen de 4 px de la costura activa los criterios de `04-route2-fallback-plan.md`.
