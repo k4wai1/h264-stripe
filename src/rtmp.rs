@@ -1257,7 +1257,6 @@ impl<T: RtmpTransport> RtmpClient<T> {
             }
             5 => {
                 self.handle_control_message(msg)?;
-                self.maybe_send_ack_for(bytes_read)?;
             }
             4 => {
                 if msg.payload.len() < 2 {
@@ -1297,6 +1296,9 @@ impl<T: RtmpTransport> RtmpClient<T> {
             }
             _ => {}
         }
+        // Comprobar el umbral de Acknowledgement con CADA mensaje recibido durante
+        // media (no solo con Window Ack Size); el envío lo hace el hilo escritor.
+        self.maybe_send_ack_for(bytes_read)?;
         Ok(())
     }
 
@@ -2531,6 +2533,82 @@ mod tests {
             m.message_type_id == 4 && m.payload == vec![0, 7, 0x12, 0x34, 0x56, 0x78]
         }));
         assert!(out_msgs.iter().any(|m| m.message_type_id == 3));
+        assert!(out_msgs.iter().any(|m| m.message_type_id == 9));
+    }
+
+    #[test]
+    fn control_reader_ack_once_per_threshold_with_correct_seq_and_clean_close() {
+        let url = parse_rtmp_url("rtmp://127.0.0.1:1935/live/test").unwrap();
+        let (transport, state) = SharedTransport::new();
+        let mut client = RtmpClient::new(transport);
+        preload_publish_responses(&state);
+        let sid = client.connect_and_publish(&url).unwrap();
+        assert_eq!(sid, 1);
+
+        // Window Acknowledgement Size=64: el propio mensaje ocupa 12+4=16 bytes.
+        // 7 User Control Stream Begin (12+6=18 bytes c/u) dan bytes_read:
+        // 16, 34, 52, 70 (ACK seq=70), 88, 106, 124, 142 (ACK seq=142).
+        let mut ctrl = Vec::new();
+        ctrl.extend_from_slice(&server_message(
+            2,
+            5,
+            0,
+            0,
+            64u32.to_be_bytes().to_vec(),
+            128,
+        ));
+        for _ in 0..7 {
+            ctrl.extend_from_slice(&server_message(
+                2,
+                4,
+                0,
+                0,
+                vec![0, 0, 0, 0, 0, 1],
+                128,
+            ));
+        }
+        {
+            let (lock, cv) = &*state;
+            let mut st = lock.lock().unwrap();
+            st.data.extend(ctrl);
+            cv.notify_all();
+        }
+        let mut saw = false;
+        for _ in 0..400 {
+            client.process_control_events().unwrap();
+            let (_, _, acks) = client.control_stats();
+            if acks >= 2 {
+                saw = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(saw, "stats={:?}", client.control_stats());
+        let (msgs, pings, acks) = client.control_stats();
+        assert_eq!(msgs, 8);
+        assert_eq!(pings, 0);
+        assert_eq!(acks, 2);
+
+        // El writer no se bloquea: puede emitir media y cerrar con join limpio.
+        client
+            .write_tag(FLV_TAG_VIDEO, 0, &[0x17, 0x00, 0x00, 0x00, 0x00])
+            .unwrap();
+        client.close().unwrap();
+        let transport = client.into_transport();
+        let out_msgs = decode_output_messages(transport.output);
+        let ack_seqs: Vec<u32> = out_msgs
+            .iter()
+            .filter(|m| m.message_type_id == 3)
+            .map(|m| {
+                u32::from_be_bytes([
+                    m.payload[0],
+                    m.payload[1],
+                    m.payload[2],
+                    m.payload[3],
+                ])
+            })
+            .collect();
+        assert_eq!(ack_seqs, vec![70, 142]);
         assert!(out_msgs.iter().any(|m| m.message_type_id == 9));
     }
 

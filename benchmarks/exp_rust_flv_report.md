@@ -372,10 +372,40 @@ Evidencia real:
   error claro y no intenta el listener; en hosts con `-listen` conserva el modo
   FFmpeg.
 
+### Prueba local de Acknowledgement RTMP (Window Ack Size pequeño): PENDIENTE
+
+Implementación preparada (sin resultados locales de esta prueba; el orquestador
+la ejecutará):
+
+- `scripts/rtmp_ping_probe.py` añade `--window-ack-size <bytes>` (default
+  `262144`, `0` desactiva) y `--ack-timeout <s>` (default `10`). Tras publish
+  envía `Window Acknowledgement Size` (tipo 5, message stream id 0), rellena con
+  `User Control Stream Begin` (tipo 4 evento 0) hasta superar el umbral y exige
+  `ACK_RECEIVED_OK seq=<u32>` al recibir `Acknowledgement` (tipo 3), con timeout
+  acotado.
+- `src/rtmp.rs` comprueba el umbral de Acknowledgement con cada mensaje recibido
+  durante media (no solo con Window Ack Size) y emite tipo 3 desde el hilo
+  escritor; test unitario de ventana pequeña/umbral/seq/cierre limpio añadido.
+- `scripts/rtmp_loopback_test.sh` expone `WINDOW_ACK_SIZE` y `ACK_TIMEOUT` y
+  exige `ACK_RECEIVED_OK` cuando `WINDOW_ACK_SIZE != 0`.
+- Estado: PENDIENTE de ejecución local serializada del orquestador.
+
+Comando sugerido para 10 s:
+
+```bash
+SERVER_KIND=probe WINDOW_ACK_SIZE=262144 ACK_TIMEOUT=10 \
+  PING_DURING_MEDIA=1 PING_AFTER_MEDIA=10 \
+  H264_STRIPE_BIN=<bin> X264_BIN=<X264_BIN> ASSET_DIR=<ASSET> AUDIO_AAC=<AUDIO_AAC> \
+  LOOPS=1 MODE=text scripts/rtmp_loopback_test.sh
+```
+
+Resultados Acknowledgement 10 s: PENDIENTE
+
 ### Estado y recomendación de integración
 
 - Probe loopback 10 s + ping: COMPLETADO.
 - Probe loopback 120 s + ping: COMPLETADO.
+- Prueba local de Acknowledgement RTMP (Window Ack Size pequeño): PENDIENTE.
 - Listener FFmpeg: NO DISPONIBLE en este host (build `--enable-librtmp` sin
   `-listen`); no validado.
 - YouTube, RTMPS y reconexión automática: NO evaluados.
@@ -416,4 +446,10 @@ target/release/h264-stripe splice \
 # 4) Validación offline del FLV recibido:
 python3 scripts/validate_rust_flv.py benchmarks/work/exp_flv/loopback.flv --fps 24
 ffmpeg -v error -i benchmarks/work/exp_flv/loopback.flv -f null -
+
+# 5) Prueba específica de Acknowledgement con ventana pequeña (10 s):
+SERVER_KIND=probe WINDOW_ACK_SIZE=262144 ACK_TIMEOUT=10 \
+  PING_DURING_MEDIA=1 PING_AFTER_MEDIA=10 \
+  H264_STRIPE_BIN=<bin> X264_BIN=<X264_BIN> ASSET_DIR=<ASSET> AUDIO_AAC=<AUDIO_AAC> \
+  LOOPS=1 MODE=text scripts/rtmp_loopback_test.sh
 ```

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Probe RTMP loopback mínimo para validar Ping Response durante media.
+"""Probe RTMP loopback mínimo para validar Ping Response y Acknowledgement durante media.
 
 Actúa como servidor RTMP local (solo loopback) para un cliente h264-stripe:
 - handshake simple C0+C1/S0+S1+S2/C2
@@ -7,13 +7,26 @@ Actúa como servidor RTMP local (solo loopback) para un cliente h264-stripe:
 - recibe tags FLV audio/vídeo como mensajes RTMP y los escribe a un FLV
 - opcionalmente envía User Control Ping Request (evento 6) durante media y
   exige recibir Ping Response (evento 7) con el mismo timestamp
+- opcionalmente envía Window Acknowledgement Size (tipo 5, message stream id 0),
+  rellena con User Control Stream Begin (tipo 4 evento 0) hasta cruzar el umbral
+  y exige recibir Acknowledgement (tipo 3) del cliente con timeout acotado
 No usa dependencias externas ni red externa; solo sockets loopback.
+
+Opciones relevantes (ver --help):
+  --window-ack-size BYTES  Window Acknowledgement Size; 0 desactiva (default 262144)
+  --ack-timeout SEGUNDOS   timeout acotado esperando Acknowledgement tipo 3 (default 10)
+  --ping-after-media N     envía Ping Request tras N mensajes de media; 0 desactiva
+
+Salidas relevantes:
+  PING_RESPONSE_OK timestamp=0x12345678
+  ACK_RECEIVED_OK seq=<u32>
 """
 import argparse
 import os
 import socket
 import struct
 import sys
+import time
 
 
 class RtmpError(Exception):
@@ -321,8 +334,18 @@ def main():
     ap.add_argument("--listen", default="127.0.0.1:1935")
     ap.add_argument("--out", required=True)
     ap.add_argument("--ping-after-media", type=int, default=10)
+    ap.add_argument("--window-ack-size", type=int, default=262144,
+                    help="Window Acknowledgement Size en bytes; 0 desactiva (default 262144)")
+    ap.add_argument("--ack-timeout", type=float, default=10.0,
+                    help="timeout (s) esperando Acknowledgement tipo 3 (default 10)")
     ap.add_argument("--timeout", type=float, default=60.0)
     args = ap.parse_args()
+    if args.window_ack_size < 0:
+        print("error: --window-ack-size debe ser >= 0", file=sys.stderr)
+        return 2
+    if args.window_ack_size > 0 and args.ack_timeout <= 0:
+        print("error: --ack-timeout debe ser > 0", file=sys.stderr)
+        return 2
 
     try:
         host, port = parse_listen(args.listen)
@@ -338,7 +361,10 @@ def main():
     print(f"probe listening on {host}:{port}", flush=True)
 
     conn, addr = srv.accept()
-    conn.settimeout(args.timeout)
+    sock_timeout = args.timeout
+    if args.window_ack_size > 0:
+        sock_timeout = min(args.timeout, max(3.0, args.ack_timeout))
+    conn.settimeout(sock_timeout)
     print(f"probe accepted {addr}", flush=True)
 
     try:
@@ -408,6 +434,20 @@ def main():
             else:
                 print(f"probe ignoring command {name}", flush=True)
 
+        window_ack_size = args.window_ack_size
+        ack_ok = False
+        ack_seq = None
+        ack_deadline = None
+        ack_fill_target = 0
+        ack_fill_bytes = 0
+        ack_fill_msg = encode_message(2, 4, 0, 0, b"\x00\x00\x00\x00\x00\x01", server_chunk)
+        if window_ack_size > 0:
+            conn.sendall(encode_message(
+                2, 5, 0, 0, window_ack_size.to_bytes(4, "big"), server_chunk
+            ))
+            ack_fill_target = window_ack_size + 128
+            print(f"probe sent Window Acknowledgement Size={window_ack_size}", flush=True)
+
         ping_after = args.ping_after_media
         ping_sent = False
         ping_ok = False
@@ -429,6 +469,11 @@ def main():
                         eof = True
                         break
                     raise
+                if ack_deadline is not None and not ack_ok and time.monotonic() > ack_deadline:
+                    raise RtmpError(
+                        f"timeout esperando Acknowledgement tipo3 (window={window_ack_size}, "
+                        f"fill_bytes={ack_fill_bytes}, target={ack_fill_target})"
+                    )
                 mtype = msg["type"]
                 payload = msg["payload"]
                 if mtype == 1 and len(payload) == 4:
@@ -462,6 +507,19 @@ def main():
                             f"probe sent Ping Request after media_count={media_count}",
                             flush=True,
                         )
+                    if window_ack_size > 0 and (not ack_ok) and ack_fill_bytes < ack_fill_target:
+                        for _ in range(64):
+                            if ack_fill_bytes >= ack_fill_target:
+                                break
+                            conn.sendall(ack_fill_msg)
+                            ack_fill_bytes += len(ack_fill_msg)
+                        if ack_fill_bytes >= ack_fill_target and ack_deadline is None:
+                            ack_deadline = time.monotonic() + args.ack_timeout
+                            print(
+                                f"probe window ack fill reached bytes={ack_fill_bytes} "
+                                f"target={ack_fill_target}",
+                                flush=True,
+                            )
                 elif mtype == 4:
                     if len(payload) >= 2:
                         event = int.from_bytes(payload[0:2], "big")
@@ -477,8 +535,20 @@ def main():
                                     f"probe Ping Response con timestamp distinto: {payload.hex()}",
                                     flush=True,
                                 )
-                elif mtype in (3, 5):
-                    # Acknowledgement / Window Acknowledgement Size del cliente.
+                elif mtype == 3:
+                    if len(payload) >= 4:
+                        seq = int.from_bytes(payload[0:4], "big")
+                        if window_ack_size > 0:
+                            if not ack_ok:
+                                ack_ok = True
+                                ack_seq = seq
+                                print(f"ACK_RECEIVED_OK seq={seq}", flush=True)
+                            else:
+                                print(f"ACK_RECEIVED_EXTRA seq={seq}", flush=True)
+                    else:
+                        print("probe Acknowledgement truncado", flush=True)
+                elif mtype == 5:
+                    # Window Acknowledgement Size del cliente.
                     pass
                 elif mtype in (17, 20):
                     try:
@@ -492,9 +562,19 @@ def main():
         if ping_sent and not ping_ok:
             print("error: no se recibió Ping Response durante media", file=sys.stderr)
             return 1
+        if window_ack_size > 0 and not ack_ok:
+            print(
+                f"error: no se recibió Acknowledgement tipo3 "
+                f"(window={window_ack_size}, fill_bytes={ack_fill_bytes}, "
+                f"target={ack_fill_target})",
+                file=sys.stderr,
+            )
+            return 1
         print(
             f"probe done media={media_count} video={video_count} audio={audio_count} "
-            f"ping_sent={ping_sent} ping_ok={ping_ok} flv_bytes={flv_bytes}",
+            f"ping_sent={ping_sent} ping_ok={ping_ok} "
+            f"window_ack_size={window_ack_size} ack_ok={ack_ok} ack_seq={ack_seq} "
+            f"ack_fill_bytes={ack_fill_bytes} flv_bytes={flv_bytes}",
             flush=True,
         )
         return 0

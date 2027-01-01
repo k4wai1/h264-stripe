@@ -21,6 +21,8 @@ fi
 NO_PACING="${NO_PACING:-0}"
 PING_DURING_MEDIA="${PING_DURING_MEDIA:-0}"
 PING_AFTER_MEDIA="${PING_AFTER_MEDIA:-10}"
+WINDOW_ACK_SIZE="${WINDOW_ACK_SIZE:-262144}"
+ACK_TIMEOUT="${ACK_TIMEOUT:-10}"
 SERVER_KIND="${SERVER_KIND:-auto}"
 CLIENT_TIMEOUT="${CLIENT_TIMEOUT:-300}"
 LISTENER_WAIT_TIMEOUT="${LISTENER_WAIT_TIMEOUT:-15}"
@@ -61,6 +63,10 @@ Variables:
                       exige recibir Ping Response (evento 7); el FLV se valida igual
                       (fuerza SERVER_KIND=probe; incompatible con SERVER_KIND=ffmpeg)
   PING_AFTER_MEDIA    mensajes de media recibidos antes de enviar el ping (defecto 10)
+  WINDOW_ACK_SIZE     Window Acknowledgement Size del probe en bytes; 0 desactiva
+                      (defecto 262144); el probe rellena con User Control Stream Begin
+                      hasta cruzar el umbral y exige ACK_RECEIVED_OK (tipo 3)
+  ACK_TIMEOUT         timeout (s) del probe esperando Acknowledgement (defecto 10)
   CLIENT_TIMEOUT      timeout (s) del cliente (defecto 300; usar timeout externo también)
   LISTENER_WAIT_TIMEOUT timeout (s) de espera del listener/probe al cerrar (defecto 15)
   --print-config      imprime configuración/plantilla sin tocar red ni binarios
@@ -96,8 +102,8 @@ done
 validate_loopback_url "$URL"
 
 if [ "$PRINT_CONFIG" = "1" ]; then
-    printf 'RTMP_URL=%s\nTEXT=%s\nX264_BIN=%s\nENCODER=%s\n' \
-        "$URL" "$TEXT" "$X264_BIN" "$ENCODER"
+    printf 'RTMP_URL=%s\nTEXT=%s\nX264_BIN=%s\nENCODER=%s\nWINDOW_ACK_SIZE=%s\nACK_TIMEOUT=%s\n' \
+        "$URL" "$TEXT" "$X264_BIN" "$ENCODER" "$WINDOW_ACK_SIZE" "$ACK_TIMEOUT"
     exit 0
 fi
 
@@ -114,6 +120,9 @@ esac
 case "$PING_DURING_MEDIA" in
     0|1) ;;
     *) die "PING_DURING_MEDIA debe ser 0 o 1" ;;
+esac
+case "$WINDOW_ACK_SIZE" in
+    ''|*[!0-9]*) die "WINDOW_ACK_SIZE debe ser un entero >= 0" ;;
 esac
 case "$SERVER_KIND" in
     auto|probe|ffmpeg) ;;
@@ -202,6 +211,7 @@ if [ "$RESOLVED_SERVER" = "probe" ]; then
     fi
     python3 "$ROOT/scripts/rtmp_ping_probe.py" \
         --listen "$AUTHORITY" --out "$OUT" --ping-after-media "$PROBE_PING_AFTER" \
+        --window-ack-size "$WINDOW_ACK_SIZE" --ack-timeout "$ACK_TIMEOUT" \
         >"$PROBE_LOG" 2>&1 &
     SERVER_PID=$!
 else
@@ -272,6 +282,11 @@ fi
 if [ "$RESOLVED_SERVER" = "probe" ]; then
     if [ "$PING_DURING_MEDIA" = "1" ] && ! grep -q 'PING_RESPONSE_OK' "$PROBE_LOG"; then
         echo "error: el probe no registró Ping Response durante media" >&2
+        cat "$PROBE_LOG" >&2 || true
+        exit 1
+    fi
+    if [ "$WINDOW_ACK_SIZE" != "0" ] && ! grep -q 'ACK_RECEIVED_OK' "$PROBE_LOG"; then
+        echo "error: el probe no registró Acknowledgement (ACK_RECEIVED_OK) con WINDOW_ACK_SIZE=$WINDOW_ACK_SIZE" >&2
         cat "$PROBE_LOG" >&2 || true
         exit 1
     fi
