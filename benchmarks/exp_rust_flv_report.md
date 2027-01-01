@@ -218,7 +218,22 @@ ldd benchmarks/work/exp_flv/ci-bin/h264-stripe || true
   (coincide con el SHA esperado).
 - Artifact CI 1A (d6067cc / run 53155408660): SHA256
   `4f8c382ed8ed459562dd83c4b690461230e9439acd03207a3855a15f393774a7`.
-- Artifact CI 1B: PENDIENTE (se completará tras el run verde de 1B).
+- Artifact CI 1B (verde): run `53157518813` (`exp-build`, branch
+  `exp/rust-flv-muxer`), commit `269c474c0111d283a2bf6314c04513ebdec3e06c`.
+  - `dist/h264-stripe` SHA256:
+    `2e0e75b59c92fcba7a4bb8bf27965a798ecd3958a611d8154ffda2ed2302f80a`
+    (verificado con `sha256sum -c SHA256SUMS`: `h264-stripe: OK`).
+  - Tamaño: `1123112` bytes.
+  - `file`: `ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=7929742fc8d5c77bd66952de7e5e1a7a893a217e, stripped`
+  - `ldd`: `ldd (0x7fbeea40b000)` (sin librerías dinámicas).
+  - Descargado en `benchmarks/work/exp_flv/ci-bin/h264-stripe` (no ejecutado).
+- Hashes SHA256 de fuentes 1B (estado del commit de código `269c474`):
+  - `src/rtmp.rs`: `1e54f160494e5d37b2386256d583405905d475489eb9e9df1fbf2572bf0c4d1d`
+  - `src/flv.rs`: `7e20046a61f45dcbfa704d4154b04df257d15515df301d456a003912a63e94ad`
+  - `src/splice.rs`: `e6baa87916a36fb7ab41e648adea6a24b4f3e6d6ebc4ce46a6870c91d0111890`
+  - `src/main.rs`: `97715c65227f669ea655df75800cec6f9ef5c9d54ef33389bdf3c6c70ecab41d`
+  - `src/lib.rs`: `645fb585ad13aae3fa6dbf28f9e36dfaab191a26548cbc9c790cba779c1b7c7e`
+  - `scripts/rtmp_loopback_test.sh`: `0717a61146bff0ddaad382a83dfbcc90e2cf74e2d1a80505b4ba1a88cb842096`
 - Hashes SHA256 de fuentes 1A (referencia histórica):
   - `src/flv.rs`: `bb2299e5a5e5cc034f847f2ddfb260ba14921fa27ee39ac276540ced47a7c817`
   - `src/splice.rs`: `e8359881a453574358953cc94dd8d7aca77fd4c563460ba22bb7dc11edd1c846`
