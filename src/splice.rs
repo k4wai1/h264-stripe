@@ -6,7 +6,10 @@ use crate::decoder::{self, DecoderBackend, PersistentDecoder, VideoFormat, DATA_
 use crate::encoder::{self, EncoderKind, X264EncodeConfig};
 use crate::flv::{extract_sps_pps_nals, video_dts_ms, AudioSource, FlvMuxer, FlvTagSink, FlvWriter};
 use crate::manifest::{FrameIdx, Manifest, StripeInfo, StripeRole};
-use crate::overlay::{paint_blink, paint_text_with, Rand10Gen, Region, TextBg};
+use crate::overlay::{
+    measure_text_bitmap, measure_text_fonts, paint_blink, paint_text_bitmap_clipped,
+    paint_text_fonts, paint_text_with, FontRenderer, MarqueeState, Rand10Gen, Region, TextBg,
+};
 use crate::prepare::{extract_sps_pps, vcl_frame_spans};
 use crate::rtmp::{connect_tcp, is_rtmp_url, parse_rtmp_url, PacingReport, Pacer};
 use crate::Result;
@@ -38,6 +41,125 @@ impl MuxEngine {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotArg {
+    pub idx: u32,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotBoxArg {
+    pub idx: u32,
+    pub x: usize,
+    pub w: usize,
+}
+
+/// Parsea `--slot <idx:texto>` dividiendo por el primer ':' (el texto puede contener ':').
+pub fn parse_slot_arg(spec: &str) -> Result<SlotArg> {
+    let (idx_s, text) = spec
+        .split_once(':')
+        .ok_or_else(|| format!("--slot inválido '{spec}': se espera idx:texto"))?;
+    let idx = idx_s
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("--slot idx inválido '{idx_s}'"))?;
+    Ok(SlotArg { idx, text: text.to_string() })
+}
+
+/// Parsea `--slot-box <idx:x:w>`.
+pub fn parse_slot_box_arg(spec: &str) -> Result<SlotBoxArg> {
+    let parts: Vec<&str> = spec.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("--slot-box inválido '{spec}': se espera idx:x:w"));
+    }
+    let idx = parts[0]
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("--slot-box idx inválido '{}'", parts[0]))?;
+    let x = parts[1]
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("--slot-box x inválido '{}'", parts[1]))?;
+    let w = parts[2]
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("--slot-box w inválido '{}'", parts[2]))?;
+    if w == 0 {
+        return Err(format!("--slot-box idx {idx} inválido: w debe ser > 0"));
+    }
+    if x.checked_add(w).is_none() {
+        return Err(format!("--slot-box idx {idx} inválido: x+w desborda"));
+    }
+    Ok(SlotBoxArg { idx, x, w })
+}
+
+/// Valida duplicados/idx inexistentes/caja fuera de rango y resuelve la caja
+/// por defecto (`x=0, w=width`) para slots sin `--slot-box`.
+pub fn resolve_slot_boxes(
+    slots: &[SlotArg],
+    boxes: &[SlotBoxArg],
+    editable_slots: &[u32],
+    width: usize,
+) -> Result<Vec<SlotBoxArg>> {
+    let mut seen_slots = std::collections::BTreeSet::new();
+    for s in slots {
+        if !seen_slots.insert(s.idx) {
+            return Err(format!("--slot duplicado para idx {}", s.idx));
+        }
+        if !editable_slots.contains(&s.idx) {
+            return Err(format!(
+                "--slot idx {} inválido: no existe franja editable con ese slot",
+                s.idx
+            ));
+        }
+    }
+    let mut box_map = std::collections::BTreeMap::new();
+    for b in boxes {
+        if box_map.contains_key(&b.idx) {
+            return Err(format!("--slot-box duplicado para idx {}", b.idx));
+        }
+        if !editable_slots.contains(&b.idx) {
+            return Err(format!(
+                "--slot-box idx {} inválido: no existe franja editable con ese slot",
+                b.idx
+            ));
+        }
+        if b.w == 0 {
+            return Err(format!("--slot-box idx {} inválido: w debe ser > 0", b.idx));
+        }
+        let end = b
+            .x
+            .checked_add(b.w)
+            .ok_or_else(|| format!("--slot-box idx {} inválido: x+w desborda", b.idx))?;
+        if end > width {
+            return Err(format!(
+                "--slot-box idx {} inválido: x+w={} fuera de ancho {} (YUV420p)",
+                b.idx, end, width
+            ));
+        }
+        box_map.insert(b.idx, *b);
+    }
+    let mut out = Vec::with_capacity(slots.len());
+    for s in slots {
+        let b = box_map
+            .get(&s.idx)
+            .copied()
+            .unwrap_or(SlotBoxArg { idx: s.idx, x: 0, w: width });
+        out.push(b);
+    }
+    Ok(out)
+}
+
+fn edits_enabled(opts: &SpliceOptions) -> bool {
+    opts.mode != EditMode::Noop || !opts.slots.is_empty()
+}
+
+struct SlotRuntime {
+    text_template: String,
+    clip: Region,
+    marquee: MarqueeState,
+}
+
 #[derive(Debug, Clone)]
 pub struct SpliceOptions {
     pub asset_dir: PathBuf,
@@ -66,6 +188,11 @@ pub struct SpliceOptions {
     pub pacing: bool,
     pub rand_seed: Option<u64>,
     pub loop_audio: bool,
+    pub fonts: Vec<PathBuf>,
+    pub slots: Vec<SlotArg>,
+    pub slot_boxes: Vec<SlotBoxArg>,
+    pub marquee_hold_ms: u32,
+    pub marquee_speed_px: u32,
 }
 
 impl SpliceOptions {
@@ -82,6 +209,8 @@ impl SpliceOptions {
             mid_preset: None, mid_rc_lookahead: None, decoder_bin: None,
             pacing: true,
             rand_seed: None, loop_audio: false,
+            fonts: Vec::new(), slots: Vec::new(), slot_boxes: Vec::new(),
+            marquee_hold_ms: 3000, marquee_speed_px: 2,
         }
     }
 }
@@ -751,7 +880,7 @@ fn streaming_splice(
         .filter(|(_, s)| s.role == StripeRole::Editable)
         .map(|(i, _)| i)
         .collect();
-    if opts.mode != EditMode::Noop && edit_stripes.is_empty() {
+    if edits_enabled(opts) && edit_stripes.is_empty() {
         return Err("manifest sin franjas editables para el modo solicitado".into());
     }
     let mut edit_idx_for_stripe: Vec<Option<usize>> = vec![None; stripes_meta.len()];
@@ -769,7 +898,51 @@ fn streaming_splice(
             .ok_or("frame_size editable desborda")?;
         Ok((width, height, frame_size))
     }).collect::<Result<Vec<_>>>()?;
-    let region = if opts.mode != EditMode::Noop {
+    let slots_mode = !opts.slots.is_empty();
+    let legacy_edit = opts.mode != EditMode::Noop && !slots_mode;
+    let mut slot_runtimes: Vec<Option<SlotRuntime>> = (0..edit_stripes.len()).map(|_| None).collect();
+    let mut active_edits: Vec<bool> = vec![legacy_edit; edit_stripes.len()];
+    if slots_mode {
+        let mut editable_slots: Vec<u32> = Vec::with_capacity(edit_stripes.len());
+        for (ord, &si) in edit_stripes.iter().enumerate() {
+            let st = &stripes_meta[si];
+            let slot = if m.schema_version >= 2 {
+                st.slot.ok_or_else(|| {
+                    format!("franja editable {} sin campo slot en manifest v2", st.id)
+                })?
+            } else {
+                ord as u32
+            };
+            editable_slots.push(slot);
+        }
+        for i in 0..editable_slots.len() {
+            for j in (i + 1)..editable_slots.len() {
+                if editable_slots[i] == editable_slots[j] {
+                    return Err(format!(
+                        "manifest: slot {} duplicado entre franjas editables",
+                        editable_slots[i]
+                    ));
+                }
+            }
+        }
+        let resolved_boxes = resolve_slot_boxes(&opts.slots, &opts.slot_boxes, &editable_slots, width)?;
+        for (ei, &slot) in editable_slots.iter().enumerate() {
+            let Some(arg) = opts.slots.iter().find(|s| s.idx == slot) else { continue };
+            let Some(b) = resolved_boxes.iter().find(|b| b.idx == slot).copied() else { continue };
+            let (w, h, _) = edit_geoms[ei];
+            let clip = Region { x: b.x, y: 0, w: b.w, h };
+            clip.validate(w, h).map_err(|e| {
+                format!("--slot-box idx {slot}: {e} (geometría YUV420p {w}x{h})")
+            })?;
+            slot_runtimes[ei] = Some(SlotRuntime {
+                text_template: arg.text.clone(),
+                clip,
+                marquee: MarqueeState::from_ms(opts.marquee_hold_ms, opts.marquee_speed_px, m.fps),
+            });
+            active_edits[ei] = true;
+        }
+    }
+    let region = if legacy_edit {
         let r = opts.region.ok_or("modo de edición requiere --region")?;
         for (ei, &si) in edit_stripes.iter().enumerate() {
             let (w, h, _) = edit_geoms[ei];
@@ -782,6 +955,12 @@ fn streaming_splice(
 
     let template = opts.text.clone().unwrap_or_else(|| "h264-stripe".into());
     let template_has_rand = template.contains("{rand10}");
+    let legacy_marquee = MarqueeState::from_ms(opts.marquee_hold_ms, opts.marquee_speed_px, m.fps);
+    let mut font_renderer: Option<FontRenderer> = if opts.fonts.is_empty() {
+        None
+    } else {
+        Some(FontRenderer::from_paths(&opts.fonts)?)
+    };
     let mut rand_rng = match opts.rand_seed {
         Some(seed) => Rand10Gen::new(seed),
         None => Rand10Gen::from_clock_and_pid(),
@@ -892,7 +1071,7 @@ fn streaming_splice(
     // Un proceso persistente HSD1 independiente por cada franja editable.
     let mut persistent_decs: Vec<Option<PersistentStripeDec>> = Vec::with_capacity(edit_stripes.len());
     for (ei, &si) in edit_stripes.iter().enumerate() {
-        if opts.mode != EditMode::Noop && decoder_backend == DecoderBackend::Persistent {
+        if active_edits[ei] && decoder_backend == DecoderBackend::Persistent {
             let src = sources[si].take().ok_or_else(|| format!("fuente editable {} no disponible", stripes_meta[si].id))?;
             let (w, h, _) = edit_geoms[ei];
             let format = VideoFormat::yuv420p(w as u32, h as u32)?;
@@ -911,8 +1090,8 @@ fn streaming_splice(
 
     for loop_idx in 0..loops {
         let mut ffmpeg_decs: Vec<Option<FfmpegStripeDec>> = Vec::with_capacity(edit_stripes.len());
-        for &si in &edit_stripes {
-            if opts.mode != EditMode::Noop && decoder_backend == DecoderBackend::Ffmpeg {
+        for (ei, &si) in edit_stripes.iter().enumerate() {
+            if active_edits[ei] && decoder_backend == DecoderBackend::Ffmpeg {
                 let path = opts.asset_dir.join(&stripes_meta[si].file);
                 ffmpeg_decs.push(Some(FfmpegStripeDec::spawn(&path)?));
             } else {
@@ -924,7 +1103,7 @@ fn streaming_splice(
         for &(asset_frame_start, chunk_count) in &chunks {
             let t_chunk = Instant::now();
             let mut x264_rss_kb = 0u64;
-            let text = if opts.mode != EditMode::Noop {
+            let text = if legacy_edit {
                 if opts.dynamic_text || template_has_rand {
                     let time_secs = (global_chunk_index * chunk_frames as u64) / m.fps.max(1) as u64;
                     render_chunk_text(
@@ -941,9 +1120,39 @@ fn streaming_splice(
             } else {
                 String::new()
             };
+            let slot_texts: Vec<String> = if slots_mode {
+                let time_secs = (global_chunk_index * chunk_frames as u64) / m.fps.max(1) as u64;
+                slot_runtimes
+                    .iter()
+                    .map(|rt| {
+                        let Some(rt) = rt.as_ref() else { return String::new() };
+                        let tmpl = &rt.text_template;
+                        if opts.dynamic_text || tmpl.contains("{rand10}") {
+                            render_chunk_text(
+                                tmpl,
+                                opts.dynamic_text,
+                                global_chunk_index + 1,
+                                loop_idx + 1,
+                                time_secs,
+                                &mut rand_rng,
+                            )
+                        } else {
+                            tmpl.clone()
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut chunk_pieces: Vec<ChunkPiece> = Vec::with_capacity(stripes_meta.len());
             for (si, st) in stripes_meta.iter().enumerate() {
-                let is_edited_editable = st.role == StripeRole::Editable && opts.mode != EditMode::Noop;
+                let is_edited_editable = if st.role == StripeRole::Editable {
+                    let ei = edit_idx_for_stripe[si]
+                        .ok_or_else(|| format!("franja editable {} sin índice", st.id))?;
+                    active_edits[ei]
+                } else {
+                    false
+                };
                 if !is_edited_editable {
                     // Buffer (o editable en noop): lectura por chunk desde disco,
                     // sin decodificar ni cargar el archivo completo en RAM.
@@ -975,13 +1184,58 @@ fn streaming_splice(
                     return Err(format!("decoder editable {} no disponible", st.id));
                 }
                 frames_read_per_edit[ei] += chunk_count;
-                let region = region.unwrap();
                 for fi in 0..chunk_count {
                     let frame = &mut raw_buf[fi * frame_size..(fi + 1) * frame_size];
-                    match opts.mode {
-                        EditMode::Blink => paint_blink(frame, w, h, region, (asset_frame_start + fi) as u64)?,
-                        EditMode::Text => paint_text_with(frame, w, h, region, &text, opts.text_bg, opts.text_outline)?,
-                        EditMode::Noop => {}
+                    let global_frame = loop_idx * m.frame_count as u64
+                        + asset_frame_start as u64
+                        + fi as u64;
+                    if slots_mode {
+                        if let Some(rt) = slot_runtimes[ei].as_ref() {
+                            let text = &slot_texts[ei];
+                            let clip = rt.clip;
+                            let offset = if let Some(fr) = font_renderer.as_mut() {
+                                let text_w = measure_text_fonts(fr, text, clip.h, opts.text_outline);
+                                rt.marquee.offset_at(global_frame, text_w, clip.w)
+                            } else {
+                                let text_w = measure_text_bitmap(text, clip.h);
+                                rt.marquee.offset_at(global_frame, text_w, clip.w)
+                            };
+                            if let Some(fr) = font_renderer.as_mut() {
+                                paint_text_fonts(
+                                    frame, w, h, clip, text, opts.text_bg,
+                                    opts.text_outline, offset, fr,
+                                )?;
+                            } else {
+                                paint_text_bitmap_clipped(
+                                    frame, w, h, clip, text, opts.text_bg,
+                                    opts.text_outline, offset,
+                                )?;
+                            }
+                        }
+                    } else {
+                        let region = region.unwrap();
+                        match opts.mode {
+                            EditMode::Blink => paint_blink(frame, w, h, region, (asset_frame_start + fi) as u64)?,
+                            EditMode::Text => {
+                                if let Some(fr) = font_renderer.as_mut() {
+                                    let text_w = measure_text_fonts(fr, &text, region.h, opts.text_outline);
+                                    let offset = if text_w <= region.w {
+                                        ((region.w - text_w) / 2) as i32
+                                    } else {
+                                        legacy_marquee.offset_at(global_frame, text_w, region.w)
+                                    };
+                                    paint_text_fonts(
+                                        frame, w, h, region, &text, opts.text_bg,
+                                        opts.text_outline, offset, fr,
+                                    )?;
+                                } else {
+                                    paint_text_with(
+                                        frame, w, h, region, &text, opts.text_bg, opts.text_outline,
+                                    )?;
+                                }
+                            }
+                            EditMode::Noop => {}
+                        }
                     }
                 }
                 let chunk_path = tmp.join(format!("edit{}_l{}_c{}.h264", si, loop_idx, global_chunk_index));
@@ -1084,7 +1338,13 @@ fn streaming_splice(
                 }
                 let rss_dec_total_mb = dec_rss_total_kb as f64 / 1024.0;
                 let rss_dec_mb = rss_dec_total_mb;
-                let n_edit = if opts.mode != EditMode::Noop { edit_stripes.len() } else { 0 };
+                let n_edit = if slots_mode {
+                    active_edits.iter().filter(|b| **b).count()
+                } else if opts.mode != EditMode::Noop {
+                    edit_stripes.len()
+                } else {
+                    0
+                };
                 eprintln!(
                     "[telemetry] chunk={} encode_ms={:.1} bytes={} chunk_kbps={:.1} rss_rust_mb={:.1} rss_x264_mb={:.1} rss_dec_mb={:.1} n_edit={} rss_dec_total_mb={:.1}",
                     global_chunk_index + 1, encode_ms, bytes, chunk_kbps, rss_rust_mb, rss_x264_mb, rss_dec_mb,
@@ -1181,6 +1441,23 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
     if opts.loop_audio && opts.mux_engine != MuxEngine::Rust {
         return Err("--loop-audio solo es compatible con --mux-engine rust".into());
     }
+    if opts.marquee_speed_px == 0 {
+        return Err("--marquee-speed-px inválido: debe ser > 0".into());
+    }
+    if !opts.slot_boxes.is_empty() && opts.slots.is_empty() {
+        return Err("--slot-box requiere al menos un --slot".into());
+    }
+    if !opts.slots.is_empty() {
+        if opts.mode == EditMode::Blink {
+            return Err("--slot no es compatible con --mode blink".into());
+        }
+        if opts.text.is_some() {
+            return Err("--slot no es compatible con --text (use solo --slot en modo slots)".into());
+        }
+        if opts.region.is_some() {
+            return Err("--slot no es compatible con --region (use --slot-box)".into());
+        }
+    }
     if let Some(p) = opts.mid_preset.as_deref() {
         encoder::validate_mid_preset(p)?;
     }
@@ -1198,7 +1475,7 @@ pub fn splice(opts: &SpliceOptions) -> Result<()> {
         return Err("manifest x264-patched sin strict_vertical_bounds=true".into());
     }
     let effective_encoder = manifest_encoder;
-    let x264_bin = if opts.mode != EditMode::Noop && effective_encoder == EncoderKind::X264Patched {
+    let x264_bin = if edits_enabled(opts) && effective_encoder == EncoderKind::X264Patched {
         let bin = encoder::resolve_x264_bin(opts.x264_bin.as_deref());
         if !bin.is_file() { return Err(format!("x264 binario no existe: {}", bin.display())); }
         Some(bin)
@@ -1542,8 +1819,64 @@ mod tests {
         assert!(opts.pacing);
         assert_eq!(opts.rand_seed, None);
         assert!(!opts.loop_audio);
+        assert_eq!(opts.marquee_hold_ms, 3000);
+        assert_eq!(opts.marquee_speed_px, 2);
+        assert!(opts.fonts.is_empty());
+        assert!(opts.slots.is_empty());
         assert_eq!(MuxEngine::parse("ffmpeg").unwrap(), MuxEngine::Ffmpeg);
         assert_eq!(MuxEngine::parse("rust").unwrap(), MuxEngine::Rust);
         assert!(MuxEngine::parse("otro").is_err());
+    }
+
+    #[test]
+    fn slot_arg_parse_splits_first_colon_and_rejects_invalid() {
+        let s = parse_slot_arg("2:hola: mundo").unwrap();
+        assert_eq!(s.idx, 2);
+        assert_eq!(s.text, "hola: mundo");
+        let empty = parse_slot_arg("0:").unwrap();
+        assert_eq!(empty.idx, 0);
+        assert_eq!(empty.text, "");
+        assert!(parse_slot_arg("sin-dos-puntos").is_err());
+        assert!(parse_slot_arg("x:texto").is_err());
+        assert!(parse_slot_arg(":texto").is_err());
+    }
+
+    #[test]
+    fn slot_box_parse_and_validation_reject_duplicates_invalid_and_out_of_range() {
+        let b = parse_slot_box_arg("1:10:200").unwrap();
+        assert_eq!(b, SlotBoxArg { idx: 1, x: 10, w: 200 });
+        assert!(parse_slot_box_arg("1:10:0").is_err());
+        assert!(parse_slot_box_arg("1:10").is_err());
+        assert!(parse_slot_box_arg("1:10:20:30").is_err());
+        assert!(parse_slot_box_arg("a:1:2").is_err());
+        assert!(parse_slot_box_arg("1:x:2").is_err());
+
+        let editable = [0u32, 1, 2, 3];
+        let slots = vec![
+            parse_slot_arg("0:A").unwrap(),
+            parse_slot_arg("2:C").unwrap(),
+        ];
+        let boxes = vec![parse_slot_box_arg("2:100:300").unwrap()];
+        let resolved = resolve_slot_boxes(&slots, &boxes, &editable, 1280).unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0], SlotBoxArg { idx: 0, x: 0, w: 1280 });
+        assert_eq!(resolved[1], SlotBoxArg { idx: 2, x: 100, w: 300 });
+
+        let dup_slots = vec![
+            parse_slot_arg("1:A").unwrap(),
+            parse_slot_arg("1:B").unwrap(),
+        ];
+        assert!(resolve_slot_boxes(&dup_slots, &[], &editable, 1280).is_err());
+        let dup_boxes = vec![
+            parse_slot_box_arg("1:0:10").unwrap(),
+            parse_slot_box_arg("1:10:10").unwrap(),
+        ];
+        assert!(resolve_slot_boxes(&slots, &dup_boxes, &editable, 1280).is_err());
+        let unknown_slot = vec![parse_slot_arg("9:A").unwrap()];
+        assert!(resolve_slot_boxes(&unknown_slot, &[], &editable, 1280).is_err());
+        let unknown_box = vec![parse_slot_box_arg("9:0:10").unwrap()];
+        assert!(resolve_slot_boxes(&slots, &unknown_box, &editable, 1280).is_err());
+        let out_of_range = vec![parse_slot_box_arg("2:1200:200").unwrap()];
+        assert!(resolve_slot_boxes(&slots, &out_of_range, &editable, 1280).is_err());
     }
 }

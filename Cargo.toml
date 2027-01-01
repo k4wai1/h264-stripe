@@ -6,6 +6,8 @@ license = "GPL-3.0-or-later"
 description = "H.264 horizontal stripe preparation, splicing and overlay tool"
 
 [dependencies]
+# Única dependencia externa directa: fontdue (rasterizador TTF/OTF en Rust puro, sin C/glibc).
+fontdue = { version = "0.9.5", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 2

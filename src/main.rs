@@ -1,13 +1,15 @@
 use h264_stripe::encoder::{self, EncoderKind};
 use h264_stripe::inspect::{inspect_asset, inspect_input};
 use h264_stripe::prepare::{prepare, PrepareOptions};
-use h264_stripe::splice::{splice, EditMode, MuxEngine, SpliceOptions};
+use h264_stripe::splice::{
+    parse_slot_arg, parse_slot_box_arg, splice, EditMode, MuxEngine, SpliceOptions,
+};
 use h264_stripe::overlay::{Region, TextBg};
 use h264_stripe::Result;
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> [--editable y:h[,y:h...]] [--total-bitrate-kbps N] [--editable-weight F] [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--decoder-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--audio <archivo.aac>] [--mux-engine ffmpeg|rust] [--mux-format flv|mp4|ts] [--no-deblock|--deblock-idc2] [--mid-preset medium|faster|veryfast|superfast] [--mid-rc-lookahead N] [--chunk-frames N] [--loop N] [--dynamic-text] [--rand-seed <u64>] [--loop-audio] [--telemetry] [--no-pacing]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]\n\nOpciones de prepare destacadas:\n  --editable y:h[,y:h...]  Franjas editables en píxeles codificados (y,h múltiplos de 16,\n                           ordenados, sin solape). Por defecto 128:64 (3 franjas clásicas).\n  --stripe-y N --stripe-h M  Alias legacy de --editable N:M.\n  --total-bitrate-kbps N   Bitrate total de vídeo repartido entre coded_h/16 filas.\n  --editable-weight F      Peso relativo de filas editables frente a buffers (def 1.0).\n  --bitrate N              Alias legacy: si no hay --total-bitrate-kbps, se usa como total.\n\nOpciones de splice destacadas:\n  --rand-seed <u64>  Semilla reproducible de {{rand10}} (A-Z0-9, 10 chars; sin seed usa reloj+PID).\n                     {{rand10}} se expande por cada chunk global de 2 s (también en cada --loop)\n                     aunque no se pase --dynamic-text.\n  --loop-audio       Solo con --mux-engine rust: al EOF de ADTS rebobina el mismo archivo y\n                     valida que la AudioSpecificConfig coincida; no reemite AACPacketType=0.\n                     Granularidad 44.1 kHz: 431 tramas*1024/44100 ≈10.0078 s por cada 10 s.");
+    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> [--editable y:h[,y:h...]] [--total-bitrate-kbps N] [--editable-weight F] [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--decoder-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--font <ruta.ttf|otf>]... [--slot <idx:texto>]... [--slot-box <idx:x:w>]... [--marquee-hold-ms N] [--marquee-speed-px N] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--audio <archivo.aac>] [--mux-engine ffmpeg|rust] [--mux-format flv|mp4|ts] [--no-deblock|--deblock-idc2] [--mid-preset medium|faster|veryfast|superfast] [--mid-rc-lookahead N] [--chunk-frames N] [--loop N] [--dynamic-text] [--rand-seed <u64>] [--loop-audio] [--telemetry] [--no-pacing]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]\n\nOpciones de prepare destacadas:\n  --editable y:h[,y:h...]  Franjas editables en píxeles codificados (y,h múltiplos de 16,\n                           ordenados, sin solape). Por defecto 128:64 (3 franjas clásicas).\n  --stripe-y N --stripe-h M  Alias legacy de --editable N:M.\n  --total-bitrate-kbps N   Bitrate total de vídeo repartido entre coded_h/16 filas.\n  --editable-weight F      Peso relativo de filas editables frente a buffers (def 1.0).\n  --bitrate N              Alias legacy: si no hay --total-bitrate-kbps, se usa como total.\n\nOpciones de splice destacadas:\n  --font <ruta.ttf|otf>  Fuente principal/fallback CJK/símbolos (repetible). Sin --font se usa exactamente el bitmap ASCII 8x16 actual.\n  --slot <idx:texto>     Texto de la franja editable con slot idx (repetible; idx=slot v2 u ordinal editable v1). Se divide por el primer ':'. Sin --slot se conserva el modo legacy --text/--region/--mode.\n  --slot-box <idx:x:w>   Recorte horizontal estricto [x,x+w) del slot idx (repetible; defecto x=0,w=ancho). x es relativo al vídeo; no pinta fuera de la caja.\n  --marquee-hold-ms N    Pausa inicial/final del marquee en ms (def 3000).\n  --marquee-speed-px N   Velocidad del marquee en px/frame (def 2).\n  --rand-seed <u64>  Semilla reproducible de {{rand10}} (A-Z0-9, 10 chars; sin seed usa reloj+PID).\n                     {{rand10}} se expande por cada chunk global de 2 s (también en cada --loop)\n                     aunque no se pase --dynamic-text.\n  --loop-audio       Solo con --mux-engine rust: al EOF de ADTS rebobina el mismo archivo y\n                     valida que la AudioSpecificConfig coincida; no reemite AACPacketType=0.\n                     Granularidad 44.1 kHz: 431 tramas*1024/44100 ≈10.0078 s por cada 10 s.");
 }
 
 fn need<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
@@ -129,6 +131,15 @@ fn cmd_splice(args: &[String]) -> Result<()> {
             }
             "--region" => opts.region=Some(parse_region_flex(need(args,&mut i,"--region")?)?),
             "--text" => opts.text=Some(need(args,&mut i,"--text")?.to_string()),
+            "--font" => opts.fonts.push(PathBuf::from(need(args,&mut i,"--font")?)),
+            "--slot" => opts.slots.push(parse_slot_arg(need(args,&mut i,"--slot")?)?),
+            "--slot-box" => opts.slot_boxes.push(parse_slot_box_arg(need(args,&mut i,"--slot-box")?)?),
+            "--marquee-hold-ms" => opts.marquee_hold_ms=need(args,&mut i,"--marquee-hold-ms")?.parse::<u32>().map_err(|_| "--marquee-hold-ms inválido")?,
+            "--marquee-speed-px" => {
+                let v=need(args,&mut i,"--marquee-speed-px")?.parse::<u32>().map_err(|_| "--marquee-speed-px inválido")?;
+                if v==0 { return Err("--marquee-speed-px inválido: debe ser > 0".into()); }
+                opts.marquee_speed_px=v;
+            }
             "--mux-audio" => opts.mux_audio=true,
             "--audio" => opts.audio_path=Some(PathBuf::from(need(args,&mut i,"--audio")?)),
             "--mux-engine" => opts.mux_engine=MuxEngine::parse(need(args,&mut i,"--mux-engine")?)?,
@@ -173,7 +184,7 @@ fn cmd_splice(args: &[String]) -> Result<()> {
     }
     opts.asset_dir=asset.ok_or("splice: falta --asset-dir")?;
     opts.out=out.ok_or("splice: falta --out")?;
-    if opts.mode==EditMode::Noop { opts.region=None; opts.text=None; }
+    if opts.mode==EditMode::Noop && opts.slots.is_empty() { opts.region=None; opts.text=None; }
     splice(&opts)?;
     eprintln!("splice OK: {} (modo {:?})", opts.out, opts.mode);
     Ok(())
