@@ -28,7 +28,7 @@
 #   ASSET_DIR_STRESS (def benchmarks/work/yt_lite/asset; solo lectura, 980k/idc2)
 #   ASSET_DIR_NORM   (def $WORK_DIR/assets/norm_720p)
 #   ASSET_DIR_1080   (def $WORK_DIR/assets/stress_motion_1080p)
-#   STRIPE_Y=128 STRIPE_H=64
+#   STRIPE_Y=128 STRIPE_H=64 STRIPE_CHUNK_FRAMES=48
 #   TASKSET          (opcional, p.ej. "taskset -c 0")
 #   RUN_SHORT=1 RUN_LONG=1
 #   SHORT_FIXTURES=stress_motion_720p,norm_720p,stress_motion_1080p
@@ -50,6 +50,7 @@ ASSET_NORM="${ASSET_DIR_NORM:-$WORK/assets/norm_720p}"
 ASSET_1080="${ASSET_DIR_1080:-$WORK/assets/stress_motion_1080p}"
 STRIPE_Y="${STRIPE_Y:-128}"
 STRIPE_H="${STRIPE_H:-64}"
+STRIPE_CHUNK_FRAMES="${STRIPE_CHUNK_FRAMES:-48}"
 TASKSET="${TASKSET:-}"
 RUN_SHORT="${RUN_SHORT:-1}"
 RUN_LONG="${RUN_LONG:-1}"
@@ -209,6 +210,10 @@ python3 "$ROOT/scripts/slim_decoder_protocol_test.py" \
   --case "stress_motion_720p_mid:1280:$STRIPE_H:$MID_STRESS" \
   --case "norm_720p_mid:1280:$STRIPE_H:$MID_NORM" \
   --case "stress_motion_1080p_mid:1920:$STRIPE_H:$MID_1080" \
+  --chunked-case "stress_motion_720p_mid_chunked_legacy:$ASSET_STRESS:$STRIPE_CHUNK_FRAMES:legacy" \
+  --chunked-case "stress_motion_720p_mid_chunked_fixed:$ASSET_STRESS:$STRIPE_CHUNK_FRAMES:fixed" \
+  --chunked-case "norm_720p_mid_chunked_fixed:$ASSET_NORM:$STRIPE_CHUNK_FRAMES:fixed" \
+  --chunked-case "stress_motion_1080p_mid_chunked_fixed:$ASSET_1080:$STRIPE_CHUNK_FRAMES:fixed" \
   | tee "$WORK/logs/protocol_bit_exact.log" | tee -a "$SUMMARY"
 grep -q 'ALL_BIT_EXACT' "$WORK/logs/protocol_bit_exact.log"
 

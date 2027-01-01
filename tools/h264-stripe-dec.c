@@ -11,7 +11,11 @@
  *   app -> dec:
  *     'C' u32 w, u32 h, u8 pix(0=yuv420p), u8 reserved(0)  -> 'A'
  *     'D' u8 flags, u32 len, len bytes Annex B              -> ('F'*) 'A'
- *         flags bit0 = END_OF_CHUNK: flush del parser al final del chunk
+ *         flags bit0 = END_OF_CHUNK: flush del parser al final del chunk.
+ *         Los paquetes que el parser entrega sin ninguna NAL VCL (solo
+ *         SPS/PPS/AUD/SEI, típicos de un flush de frontera de chunk) no son
+ *         imágenes y se filtran antes de avcodec_send_packet; los paquetes con
+ *         VCL se envían sin ignorar errores del decoder.
  *     'F'                                                    -> ('F'*) 'A'
  *         drena parser/decoder y reinicia estado conservando config
  *     'Q'                                                    -> exit(0)
@@ -39,6 +43,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "h264_stripe_dec_framing.h"
 
 #define PROTOCOL_MAGIC "HSD1"
 #define CMD_CONFIG 'C'
@@ -276,6 +281,9 @@ static void drain_receive(Decoder *d) {
 
 static void feed_packet(Decoder *d, const uint8_t *buf, int size) {
     if (size <= 0) return;
+    if (!packet_has_vcl(buf, size)) {
+        return;
+    }
     av_packet_unref(d->pkt);
     if (av_new_packet(d->pkt, size) < 0) die_msg("av_new_packet(%d) falló", size);
     memcpy(d->pkt->data, buf, (size_t)size);
@@ -299,6 +307,7 @@ static void decode_bytes(Decoder *d, const uint8_t *data, size_t len) {
         int chunk = left > (size_t)INT32_MAX ? INT32_MAX : (int)left;
         const uint8_t *buf = data + off;
         int remaining = chunk;
+        int stalls = 0;
         while (remaining > 0) {
             uint8_t *out = NULL;
             int out_size = 0;
@@ -306,8 +315,15 @@ static void decode_bytes(Decoder *d, const uint8_t *data, size_t len) {
                                         buf, remaining,
                                         AV_NOPTS_VALUE, AV_NOPTS_VALUE, 0);
             if (used < 0) die_av("av_parser_parse2", used);
-            if (used == 0 && out_size == 0) {
-                die_msg("av_parser_parse2 no consumió entrada (%d bytes restantes)", remaining);
+            if (used == 0) {
+                if (out_size <= 0) {
+                    die_msg("av_parser_parse2 no consumió entrada (%d bytes restantes)", remaining);
+                }
+                if (++stalls > 16) {
+                    die_msg("av_parser_parse2 sin progreso (%d bytes restantes)", remaining);
+                }
+            } else {
+                stalls = 0;
             }
             if (out_size > 0) feed_packet(d, out, out_size);
             buf += used;

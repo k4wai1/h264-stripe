@@ -33,6 +33,8 @@ jobs:
             alpine:3.20 sh -eu -c '
               apk add --no-cache build-base nasm pkgconfig perl file binutils
               nasm -v
+              cc -std=c99 -Wall -Wextra -Werror -o /tmp/test_framing tools/test_h264_stripe_dec_framing.c
+              /tmp/test_framing
               mkdir -p /tmp/ffbuild
               cp -a /ffmpeg-src /tmp/ffbuild/ffmpeg
               cd /tmp/ffbuild/ffmpeg

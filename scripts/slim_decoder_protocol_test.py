@@ -6,17 +6,29 @@ Uso:
     --decoder-bin benchmarks/work/exp_slim/ci-bin/h264-stripe-dec \
     --ffmpeg ffmpeg \
     --case stress_motion_720p:1280:720:streams/stress_motion_720p_10s.h264 \
-    --case norm_720p:1280:720:streams/norm_720p_10s.h264 \
-    --case stress_motion_1080p:1920:1080:streams/stress_motion_1080p_10s.h264
+    --chunked-case stress_motion_720p_mid:benchmarks/work/yt_lite/asset:48:fixed
 
-Cada caso es NAME:WIDTH:HEIGHT:PATH_H264_ANNEX_B. El script replica la
-política del adaptador Rust: reutiliza el proceso mientras la geometría no
-cambia (p. ej. 720p -> 720p) y lo reinicia cuando cambia (p. ej. 720p ->
-1080p). Tras cada pista envía FLUSH y verifica que no sobran frames. La
-comparación es byte a byte contra `ffmpeg -f rawvideo -pix_fmt yuv420p`.
+Cada `--case` es NAME:WIDTH:HEIGHT:PATH_H264_ANNEX_B (pista completa en un DATA).
+Cada `--chunked-case` es NAME:ASSET_DIR:CHUNK_FRAMES[:fixed|legacy] y divide
+`mid.h264` usando los offsets FrameIdx de `manifest.json` en chunks de
+CHUNK_FRAMES frames, cada uno con DATA_FLAG_END_OF_CHUNK:
+  - fixed: framing corregido de PersistentMidChunks::read_chunk (fronteras al
+    final de la última VCL de cada chunk; el prefijo SPS/PPS/AUD/SEI del
+    siguiente IDR va al inicio del chunk siguiente).
+  - legacy: framing antiguo (primer chunk 0..frames[48].offset; siguientes
+    data[..header_len] + span de 48 frames) para reproducir el bug de flush
+    con SPS/PPS colgantes.
+
+El script replica la política del adaptador Rust: reutiliza el proceso mientras
+la geometría no cambia (p. ej. 720p -> 720p) y lo reinicia cuando cambia
+(p. ej. 720p -> 1080p). Compara byte a byte contra `ffmpeg -f rawvideo
+-pix_fmt yuv420p`, verifica el número de frames esperado, mismo PID dentro de
+cada caso y FLUSH final sin frames extra.
 """
 import argparse
 import hashlib
+import json
+import os
 import struct
 import subprocess
 import sys
@@ -174,18 +186,72 @@ def read_exact_stream(stream, n):
     return bytes(buf)
 
 
-def compare_case(dec, ffmpeg, name, w, h, path):
+def load_mid_asset(asset_dir):
+    with open(os.path.join(asset_dir, "manifest.json"), "r", encoding="utf-8") as f:
+        m = json.load(f)
+    mid = next((s for s in m["stripes"] if s.get("name") == "mid"), None)
+    if mid is None:
+        raise ProtocolError(f"{asset_dir}: manifest sin stripe mid")
+    frames = []
+    for g in m["gops"]:
+        st = next((s for s in g["stripes"] if s.get("name") == "mid"), None)
+        if st is None:
+            raise ProtocolError(f"{asset_dir}: GOP sin stripe mid")
+        frames.extend(st["frames"])
+    if len(frames) != int(m["frame_count"]):
+        raise ProtocolError(
+            f"{asset_dir}: frames mid {len(frames)} != frame_count {m['frame_count']}"
+        )
+    mid_path = os.path.join(asset_dir, mid["file"])
+    with open(mid_path, "rb") as f:
+        data = f.read()
+    return int(m["logical_w"]), int(mid["visible_h"]), frames, data, mid_path
+
+
+def build_mid_chunks(asset_dir, chunk_frames, mode):
+    w, h, frames, data, mid_path = load_mid_asset(asset_dir)
+    if chunk_frames <= 0:
+        raise ProtocolError("CHUNK_FRAMES debe ser > 0")
+    if mode not in ("fixed", "legacy"):
+        raise ProtocolError(f"modo de chunk inválido: {mode}")
+    chunks = []
+    if mode == "fixed":
+        for start in range(0, len(frames), chunk_frames):
+            count = min(chunk_frames, len(frames) - start)
+            start_byte = 0 if start == 0 else frames[start - 1]["offset"] + frames[start - 1]["length"]
+            last = frames[start + count - 1]
+            end_byte = last["offset"] + last["length"]
+            if not (0 <= start_byte <= end_byte <= len(data)):
+                raise ProtocolError(
+                    f"rango fixed inválido {start_byte}..{end_byte} para {mid_path}"
+                )
+            chunks.append(data[start_byte:end_byte])
+    else:
+        header_len = frames[0]["offset"]
+        for start in range(0, len(frames), chunk_frames):
+            count = min(chunk_frames, len(frames) - start)
+            end_idx = start + count
+            end_byte = frames[end_idx]["offset"] if end_idx < len(frames) else len(data)
+            if start == 0:
+                chunks.append(data[0:end_byte])
+            else:
+                start_byte = frames[start]["offset"]
+                chunks.append(data[:header_len] + data[start_byte:end_byte])
+    return w, h, frames, data, mid_path, chunks
+
+
+def run_compare(dec, ffmpeg, name, w, h, path, chunks=None, expected_frames=None, chunk_mode=None):
     frame_size = w * h * 3 // 2
+    pid_start = dec.pid
     ref = subprocess.Popen(
         [ffmpeg, "-v", "error", "-i", path, "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    with open(path, "rb") as f:
-        data = f.read()
     frames = 0
     digest = hashlib.sha256()
     max_abs = 0
+
     def compare_frame(frame):
         nonlocal frames, max_abs
         if len(frame) != frame_size:
@@ -204,18 +270,45 @@ def compare_case(dec, ffmpeg, name, w, h, path):
         digest.update(frame)
         frames += 1
 
-    for frame in dec.send_data(data, end_of_chunk=True):
-        compare_frame(frame)
-    for frame in dec.flush_frames():
-        compare_frame(frame)
-    extra = ref.stdout.read(1)
-    ref_err = ref.stderr.read().decode("utf-8", "replace").strip()
-    rc = ref.wait()
-    if extra:
-        raise ProtocolError(f"{name}: FFmpeg devolvió frames extra")
-    if rc != 0 or ref_err:
-        raise ProtocolError(f"{name}: FFmpeg rc={rc} stderr={ref_err!r}")
-    return frames, digest.hexdigest()
+    try:
+        if chunks is None:
+            with open(path, "rb") as f:
+                data = f.read()
+            for frame in dec.send_data(data, end_of_chunk=True):
+                compare_frame(frame)
+        else:
+            for ci, chunk in enumerate(chunks):
+                for frame in dec.send_data(chunk, end_of_chunk=True):
+                    compare_frame(frame)
+                if dec.pid != pid_start:
+                    raise ProtocolError(
+                        f"{name}: PID cambió durante chunk {ci}: {pid_start} -> {dec.pid}"
+                    )
+        for frame in dec.flush_frames():
+            compare_frame(frame)
+        extra = ref.stdout.read(1)
+        ref_err = ref.stderr.read().decode("utf-8", "replace").strip()
+        rc = ref.wait()
+        if extra:
+            raise ProtocolError(f"{name}: FFmpeg devolvió frames extra")
+        if rc != 0 or ref_err:
+            raise ProtocolError(f"{name}: FFmpeg rc={rc} stderr={ref_err!r}")
+        if dec.pid != pid_start:
+            raise ProtocolError(f"{name}: PID cambió ({pid_start} -> {dec.pid})")
+        if expected_frames is not None and frames != expected_frames:
+            raise ProtocolError(
+                f"{name}: frames={frames} != esperados {expected_frames}"
+            )
+    except Exception:
+        try:
+            ref.kill()
+        except OSError:
+            pass
+        raise
+    info = f"frames={frames}"
+    if chunks is not None:
+        info += f" chunks={len(chunks)} chunk_frames={chunk_mode[1]} chunk_mode={chunk_mode[0]}"
+    return frames, digest.hexdigest(), info
 
 
 def parse_case(spec):
@@ -226,20 +319,45 @@ def parse_case(spec):
     return name, int(w), int(h), path
 
 
+def parse_chunked_case(spec):
+    parts = spec.split(":")
+    if len(parts) not in (3, 4):
+        raise SystemExit(f"--chunked-case inválido '{spec}' (NAME:ASSET_DIR:CHUNK_FRAMES[:fixed|legacy])")
+    name, asset_dir, cf = parts[0], parts[1], int(parts[2])
+    mode = parts[3] if len(parts) == 4 else "fixed"
+    return name, asset_dir, cf, mode
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--decoder-bin", required=True)
     ap.add_argument("--ffmpeg", default="ffmpeg")
-    ap.add_argument("--case", action="append", required=True, metavar="NAME:W:H:PATH")
+    ap.add_argument("--case", action="append", default=[], metavar="NAME:W:H:PATH")
+    ap.add_argument("--chunked-case", action="append", default=[],
+                    metavar="NAME:ASSET_DIR:CHUNK_FRAMES[:fixed|legacy]")
     args = ap.parse_args()
+    if not args.case and not args.chunked_case:
+        raise SystemExit("falta --case o --chunked-case")
 
-    cases = [parse_case(c) for c in args.case]
+    jobs = []
+    for spec in args.case:
+        name, w, h, path = parse_case(spec)
+        jobs.append({"name": name, "w": w, "h": h, "path": path, "chunks": None})
+    for spec in args.chunked_case:
+        name, asset_dir, cf, mode = parse_chunked_case(spec)
+        w, h, frames, _data, path, chunks = build_mid_chunks(asset_dir, cf, mode)
+        jobs.append({
+            "name": name, "w": w, "h": h, "path": path, "chunks": chunks,
+            "expected_frames": len(frames), "chunk_info": (mode, cf),
+        })
+
     dec = PersistentDecoder(args.decoder_bin)
     last_fmt = None
     last_pid = None
     ok = True
     try:
-        for name, w, h, path in cases:
+        for job in jobs:
+            name, w, h, path = job["name"], job["w"], job["h"], job["path"]
             fmt = (w, h)
             restarted = dec.configure(w, h)
             pid = dec.pid
@@ -251,13 +369,18 @@ def main():
                 raise ProtocolError(f"{name}: cambio de geometría sin reinicio")
             if last_fmt is not None and last_fmt != fmt and pid == last_pid:
                 raise ProtocolError(f"{name}: cambio de geometría reutilizó el PID {pid}")
-            frames, digest = compare_case(dec, args.ffmpeg, name, w, h, path)
+            frames, digest, info = run_compare(
+                dec, args.ffmpeg, name, w, h, path,
+                chunks=job["chunks"],
+                expected_frames=job.get("expected_frames"),
+                chunk_mode=job.get("chunk_info"),
+            )
             transition = (
                 "start" if last_fmt is None
                 else ("same-format-reuse" if last_fmt == fmt else "geometry-restart")
             )
             print(
-                f"{name}: {w}x{h} frames={frames} pid={pid} transition={transition} "
+                f"{name}: {w}x{h} {info} pid={pid} transition={transition} "
                 f"sha256={digest} bit_exact=OK"
             )
             last_fmt = fmt

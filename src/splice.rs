@@ -149,14 +149,66 @@ struct MidChunk {
     spans: Vec<(usize, usize, bool)>,
 }
 
+/// Calcula el rango de bytes `[start, end)` de un chunk que cubre exactamente
+/// los frames VCL `[start_frame, start_frame + count)` de `mid.h264`.
+///
+/// El stream se parte en fronteras de VCL: el chunk 0 empieza en 0 (incluye
+/// SPS/PPS/SEI iniciales); cada chunk siguiente empieza justo al terminar la
+/// última VCL del chunk anterior (incluyendo así cualquier SPS/PPS/AUD/SEI de
+/// prefijo del siguiente frame) y termina al terminar su última VCL. Así los
+/// prefijos no-VCL nunca quedan colgando al final de un chunk (que haría que
+/// el flush del parser emitiera un access unit sin VCL).
+fn mid_chunk_byte_range(
+    frames: &[FrameIdx],
+    data_len: usize,
+    start_frame: usize,
+    count: usize,
+) -> Result<(usize, usize)> {
+    if count == 0 {
+        return Err("chunk de frames vacío".into());
+    }
+    let end_frame = start_frame
+        .checked_add(count)
+        .ok_or("mid_chunk_byte_range: overflow de frames")?;
+    if end_frame > frames.len() {
+        return Err(format!(
+            "mid_chunk_byte_range: frames {start_frame}..{end_frame} fuera de {}",
+            frames.len()
+        ));
+    }
+    let start = if start_frame == 0 {
+        0
+    } else {
+        let prev = &frames[start_frame - 1];
+        let prev_off = prev.offset as usize;
+        let prev_len = prev.length as usize;
+        prev_off
+            .checked_add(prev_len)
+            .ok_or("mid_chunk_byte_range: overflow span previo")?
+    };
+    let last = &frames[end_frame - 1];
+    let last_off = last.offset as usize;
+    let last_len = last.length as usize;
+    let end = last_off
+        .checked_add(last_len)
+        .ok_or("mid_chunk_byte_range: overflow span final")?;
+    if start > end || end > data_len {
+        return Err(format!(
+            "mid_chunk_byte_range: rango {start}..{end} inválido para data_len={data_len}"
+        ));
+    }
+    Ok((start, end))
+}
+
 /// Fuente de chunks raw de `mid` usando el decodificador persistente HSD1.
 /// Reutiliza el proceso entre chunks y loops mientras la geometría/formato no
-/// cambie; `finish_loop` hace FLUSH entre loops y `close` cierra el proceso.
+/// cambie; no hace FLUSH entre chunks ni entre loops: mantiene el estado del
+/// codec (los chunks empiezan en IDR con SPS/PPS) y solo hace FLUSH al final
+/// de la pista/loop completo (`finish_track`).
 struct PersistentMidChunks {
     dec: PersistentDecoder,
     data: Vec<u8>,
     frames: Vec<FrameIdx>,
-    header_len: usize,
     format: VideoFormat,
     chunk_frames: usize,
     next_frame: usize,
@@ -179,10 +231,6 @@ impl PersistentMidChunks {
         if frames.is_empty() {
             return Err("manifest sin frames para mid".into());
         }
-        let header_len = frames[0].offset as usize;
-        if header_len > data.len() {
-            return Err("manifest mid: offset inicial fuera de mid.h264".into());
-        }
         let mut prev = 0usize;
         for (i, fr) in frames.iter().enumerate() {
             let off = fr.offset as usize;
@@ -199,7 +247,6 @@ impl PersistentMidChunks {
             dec,
             data,
             frames,
-            header_len,
             format,
             chunk_frames,
             next_frame: 0,
@@ -224,24 +271,9 @@ impl PersistentMidChunks {
         if out.len() < needed {
             return Err(format!("buffer de chunk insuficiente: {} < {needed}", out.len()));
         }
-        let start = if start_frame == 0 {
-            0
-        } else {
-            self.frames[start_frame].offset as usize
-        };
-        let end = if start_frame + count < self.frames.len() {
-            self.frames[start_frame + count].offset as usize
-        } else {
-            self.data.len()
-        };
-        if start > end || end > self.data.len() {
-            return Err(format!("rango de chunk mid inválido {start}..{end}"));
-        }
+        let (start, end) = mid_chunk_byte_range(&self.frames, self.data.len(), start_frame, count)?;
         let mut chunk = std::mem::take(&mut self.chunk_buf);
         chunk.clear();
-        if start_frame > 0 {
-            chunk.extend_from_slice(&self.data[..self.header_len]);
-        }
         chunk.extend_from_slice(&self.data[start..end]);
         let fi = std::cell::Cell::new(0usize);
         let mut sink = |frame: &[u8]| -> Result<()> {
@@ -258,17 +290,14 @@ impl PersistentMidChunks {
         };
         let decode_res = self.dec.decode_data(&chunk, DATA_FLAG_END_OF_CHUNK, &mut sink);
         self.chunk_buf = chunk;
-        let mut got = decode_res?;
-        // Si el stream tuviera reordenamiento/delay, FLUSH drena los frames que
-        // falten; los chunks del pipeline empiezan en IDR, así que reiniciar el
-        // estado del códec aquí es seguro.
-        if fi.get() < count {
-            let flushed = self.dec.flush(&mut sink)?;
-            got += flushed;
-        }
+        let got = decode_res?;
+        // El pipeline es bf=0: END_OF_CHUNK hace flush del parser y el decoder
+        // entrega todos los frames sin necesitar FLUSH de codec por chunk. No
+        // se llama dec.flush() aquí porque reiniciaría el estado de referencia
+        // y ocultaría frames faltantes; si falta o sobra alguno es error.
         if got != count || fi.get() != count {
             return Err(format!(
-                "decoder devolvió {got}/{} frames en chunk, esperados {count}",
+                "decoder devolvió {got}/{} frames en chunk, esperados {count} (bf=0 sin flush por chunk)",
                 fi.get()
             ));
         }
@@ -276,11 +305,17 @@ impl PersistentMidChunks {
         Ok(needed)
     }
 
-    /// Flush de fin de loop: drena/verifica que no sobran frames y reinicia el
-    /// estado del códec conservando el proceso (misma geometría/formato).
-    fn finish_loop(&mut self) -> Result<()> {
+    /// Prepara el siguiente loop reutilizando el mismo codec/estado (sin
+    /// FLUSH): el siguiente loop empieza de nuevo en un IDR con SPS/PPS.
+    fn rewind_loop(&mut self) {
+        self.next_frame = 0;
+    }
+
+    /// FLUSH único de fin de pista: drena/verifica que no sobran frames y
+    /// reinicia el estado del codec conservando el proceso.
+    fn finish_track(&mut self) -> Result<()> {
         self.dec
-            .flush(|_frame| Err("decoder devolvió frame extra en FLUSH de fin de loop".to_string()))?;
+            .flush(|_frame| Err("decoder devolvió frame extra en FLUSH de fin de pista".to_string()))?;
         self.next_frame = 0;
         Ok(())
     }
@@ -408,7 +443,7 @@ fn edited_mid(asset_dir: &Path, m: &Manifest, opts: &SpliceOptions, encoder_kind
         if got < chunk_bytes_max { break; }
     }
     if let Some(mut pd) = persistent_dec.take() {
-        pd.finish_loop()?;
+        pd.finish_track()?;
         pd.close()?;
     } else if let Some(mut child) = dec.take() {
         let dec_status = child.wait().map_err(|e| format!("esperando decoder mid: {e}"))?;
@@ -850,7 +885,7 @@ fn streaming_splice(
             break;
         }
         if let Some(pd) = persistent_mid.as_mut() {
-            pd.finish_loop()?;
+            pd.rewind_loop();
             if frames_read_loop != m.frame_count as usize {
                 return Err(format!("mid editado: frames {} != manifest {} en loop {}", frames_read_loop, m.frame_count, loop_idx + 1));
             }
@@ -872,6 +907,9 @@ fn streaming_splice(
         }
     }
     if let Some(mut pd) = persistent_mid.take() {
+        if !stopped_early {
+            pd.finish_track()?;
+        }
         pd.close()?;
     }
     let _ = fs::remove_dir_all(&tmp);
@@ -1048,5 +1086,72 @@ mod tests {
         assert_eq!(expand_text_template("A {foo} {chunk}", 3, 1, 4), "A {foo} 3");
         assert_eq!(format_mmss(0), "00:00");
         assert_eq!(format_mmss(125), "02:05");
+    }
+
+    fn test_frame(offset: usize, length: usize) -> FrameIdx {
+        FrameIdx { offset: offset as u64, length: length as u64, key: false }
+    }
+
+    #[test]
+    fn mid_chunk_ranges_partition_at_vcl_ends_and_keep_prefixes_in_next_chunk() {
+        // Layout: header[0..10), f0[10..20), f1[20..30), SPS/PPS[30..35),
+        // f2[35..45), f3[45..55), SPS/PPS[55..60), f4[60..70).
+        let frames = vec![
+            test_frame(10, 10),
+            test_frame(20, 10),
+            test_frame(35, 10),
+            test_frame(45, 10),
+            test_frame(60, 10),
+        ];
+        let data_len = 70;
+        let r0 = mid_chunk_byte_range(&frames, data_len, 0, 2).unwrap();
+        let r1 = mid_chunk_byte_range(&frames, data_len, 2, 2).unwrap();
+        let r2 = mid_chunk_byte_range(&frames, data_len, 4, 1).unwrap();
+        // El chunk 0 termina en la VCL f1 (30), no en el offset VCL de f2 (35):
+        // el prefijo SPS/PPS 30..35 pertenece al chunk 1.
+        assert_eq!(r0, (0, 30));
+        assert_eq!(r1, (30, 55));
+        assert_eq!(r2, (55, 70));
+        assert_eq!(r0.1, r1.0);
+        assert_eq!(r1.1, r2.0);
+        assert_eq!(r0.0, 0);
+        assert_eq!(r2.1, data_len);
+    }
+
+    #[test]
+    fn mid_chunk_ranges_240_frames_48_are_contiguous_and_cover_file() {
+        let mut frames = Vec::new();
+        let mut pos = 4usize; // prefijo inicial
+        for i in 0..240usize {
+            if i % 48 == 0 && i > 0 {
+                pos += 35; // SPS/PPS de prefijo del siguiente IDR
+            }
+            let len = 7 + (i % 5);
+            frames.push(test_frame(pos, len));
+            pos += len;
+        }
+        let data_len = pos;
+        let mut prev_end = 0usize;
+        let mut total_frames = 0usize;
+        for start in (0..240).step_by(48) {
+            let count = 48.min(240 - start);
+            let (s, e) = mid_chunk_byte_range(&frames, data_len, start, count).unwrap();
+            assert_eq!(s, prev_end);
+            let last = &frames[start + count - 1];
+            assert_eq!(e, last.offset as usize + last.length as usize);
+            prev_end = e;
+            total_frames += count;
+        }
+        assert_eq!(total_frames, 240);
+        assert_eq!(prev_end, data_len);
+    }
+
+    #[test]
+    fn mid_chunk_range_rejects_invalid_requests() {
+        let frames = vec![test_frame(10, 10), test_frame(20, 10)];
+        assert!(mid_chunk_byte_range(&frames, 30, 0, 0).is_err());
+        assert!(mid_chunk_byte_range(&frames, 30, 1, 2).is_err());
+        assert!(mid_chunk_byte_range(&frames, 25, 0, 2).is_err());
+        assert_eq!(mid_chunk_byte_range(&frames, 30, 0, 2).unwrap(), (0, 30));
     }
 }
