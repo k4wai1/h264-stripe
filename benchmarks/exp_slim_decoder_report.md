@@ -10,6 +10,7 @@ Commits de esta fase:
 - `bdd30dc467f3b6747c31b818887b7a57bd5e94f9` — assets base 720p de solo lectura, modo `text` aprobado y fase larga 120 s.
 - `e696373` — primera corrección de framing por chunks y filtrado de paquetes parser sin VCL; tests de framing.
 - `6dc6f88eed450d707662c2dc6ebf5fd484aacc13` — reset del parser H.264 tras el EOF de `flush_parser` en cada `END_OF_CHUNK`, cobertura de trailing final y script de reproducción fixed/legacy independiente.
+- `5b3cb4631d58f6c72e53b94935bce7e8ab8afa15` — reporte y metadatos CI finales; commit validado localmente por el orquestador (`local-5b3cb46`).
 
 No se tocaron `route1_report.md`, `route2_report.md`, `route2_asm_report.md`, `main`, `hola`, tags, PRs, `YT_KEY` ni YouTube. No se recompiló x264.
 
@@ -80,7 +81,7 @@ Correcciones en `6dc6f88`:
 - `scripts/slim_decoder_protocol_test.py`: el chunk `fixed` final incluye `len(data)` para cubrir trailing.
 - `scripts/repro_slim_decoder_chunk_bug.sh`: ejecuta `fixed` primero y siempre de forma independiente (resultado vinculante); ejecuta `legacy` después y reporta su resultado por separado; el exit code depende solo de `fixed`.
 
-Estado: `fixed` debe repetirse localmente por el orquestador con el artifact de `6dc6f88` (`h264-stripe-dec` SHA256 `7d63fbc26b43924509f03a68241796a64bbac4444b7900ddb3d2dabdfdbdb3f4`); no se declara resuelto localmente hasta esa repetición.
+Estado histórico: `fixed` se repitió localmente por el orquestador en `local-5b3cb46` con el artifact de `5b3cb46`/`6dc6f88` (`h264-stripe-dec` SHA256 `7d63fbc26b43924509f03a68241796a64bbac4444b7900ddb3d2dabdfdbdb3f4`): 240 frames, 5 chunks de 48, mismo PID, bit-exacto y `ALL_BIT_EXACT`. Ver `Validación local serializada: COMPLETADA`.
 
 ## Build CI (solo GitHub Actions)
 
@@ -91,7 +92,7 @@ Workflows:
   Enlaza `h264-stripe-dec` con `cc -static` contra las libs estáticas musl, aplica `strip --strip-all`, verifica `file` estático, ausencia de `glibc|ld-linux|libc.so.6`, `ldd`, ausencia de `PT_INTERP` (`readelf -l`), genera `dist/SHA256SUMS` y sube artifact `h264-stripe-dec-musl` (`dist/h264-stripe-dec`, `dist/SHA256SUMS`). No compila x264.
 - Verificación CI registrada: `x86 assembler: nasm` (NASM 2.16.03), objetos `X86ASM` de `libavcodec/x86` generados y comprobados con `find`.
 
-### Resultados CI (commits `bdd30dc`, `e696373` y `6dc6f88`)
+### Resultados CI (commits `bdd30dc`, `e696373`, `6dc6f88` y `5b3cb46`)
 
 | commit | workflow | run ID | estado | artifact |
 |---|---|---:|---|---|
@@ -101,15 +102,17 @@ Workflows:
 | `e696373` | `build-slim-decoder` | `53157724583` | success | `h264-stripe-dec-musl` |
 | `6dc6f88eed450d707662c2dc6ebf5fd484aacc13` | `exp-build` | `53159310249` | success | `h264-stripe-musl` |
 | `6dc6f88eed450d707662c2dc6ebf5fd484aacc13` | `build-slim-decoder` | `53159310252` | success | `h264-stripe-dec-musl` |
+| `5b3cb4631d58f6c72e53b94935bce7e8ab8afa15` | `exp-build` | `53159622250` | success | `h264-stripe-musl` |
+| `5b3cb4631d58f6c72e53b94935bce7e8ab8afa15` | `build-slim-decoder` | `53159622310` | success | `h264-stripe-dec-musl` |
 
-Runs anteriores: `9e1e220` → `53155570670`/`53155570663`; `44fa841` → `53155196524`/`53155196521`. Los artifacts de `bdd30dc` mantenían `h264-stripe-dec` `98b32e50…` y `h264-stripe` `d11a0abe…`; `e696373` produjo `fc6f5cff…`/`8626b008…`; `6dc6f88` produce los finales:
+Runs anteriores: `9e1e220` → `53155570670`/`53155570663`; `44fa841` → `53155196524`/`53155196521`. Los artifacts de `bdd30dc` mantenían `h264-stripe-dec` `98b32e50…` y `h264-stripe` `d11a0abe…`; `e696373` produjo `fc6f5cff…`/`8626b008…`; `6dc6f88` y `5b3cb46` producen los finales (mismos hashes):
 
 | artifact | archivo local | bytes | SHA256 | file/ldd |
 |---|---|---:|---|---|
 | `h264-stripe-dec-musl` | `benchmarks/work/exp_slim/ci-bin/h264-stripe-dec` | 1,631,680 | `7d63fbc26b43924509f03a68241796a64bbac4444b7900ddb3d2dabdfdbdb3f4` | ELF 64-bit LSB executable, x86-64, statically linked, stripped; `ldd`: Not a valid dynamic program; sin glibc/PT_INTERP |
 | `h264-stripe-musl` | `benchmarks/work/exp_slim/ci-bin/h264-stripe/h264-stripe` | 1,041,192 | `a63ac4848fc9c3e91e731ca4f39b535b8d5703280f9e120b477f35e89c55b325` | ELF 64-bit LSB pie executable, static-pie linked, stripped; sin glibc/PT_INTERP |
 
-Descargados de los runs finales `53159310249`/`53159310252` y verificados con `sha256sum -c`, `file` y `ldd`; OK. Zip `h264-stripe-dec-musl`: 592,297 bytes; `h264-stripe-musl`: 517,929 bytes. En CI de `6dc6f88`: `exp-build` 40 tests lib OK (incluidos los 3 `mid_chunk_*` actualizados con trailing final); `build-slim-decoder` `test_h264_stripe_dec_framing: OK` y objetos `X86ASM` con NASM 2.16.03.
+Descargados de los runs finales `53159310249`/`53159310252` (`6dc6f88`) y re-verificados en los runs `53159622250`/`53159622310` (`5b3cb46`, head de la validación local): mismos SHA256, `sha256sum -c`, `file` y `ldd` OK. Zip `h264-stripe-dec-musl`: 592,297 bytes; `h264-stripe-musl`: 517,929 bytes. En CI de `6dc6f88`/`5b3cb46`: `exp-build` 40 tests lib OK (incluidos los 3 `mid_chunk_*` actualizados con trailing final); `build-slim-decoder` `test_h264_stripe_dec_framing: OK` y objetos `X86ASM` con NASM 2.16.03.
 
 Fuente FFmpeg:
 - versión: `n6.1.6` (tarball oficial `ffmpeg-6.1.6.tar.xz`)
@@ -121,9 +124,11 @@ Comandos CI usados:
 gh run list --branch exp/slim-decoder
 gh run watch 53159310249 --exit-status
 gh run watch 53159310252 --exit-status
-gh run view 53159310252 --log
-gh run download 53159310252 --dir benchmarks/work/exp_slim/ci-bin --name h264-stripe-dec-musl
-gh run download 53159310249 --dir benchmarks/work/exp_slim/ci-bin/h264-stripe --name h264-stripe-musl
+gh run watch 53159622250 --exit-status
+gh run watch 53159622310 --exit-status
+gh run view 53159622310 --log
+gh run download 53159622310 --dir benchmarks/work/exp_slim/ci-bin --name h264-stripe-dec-musl
+gh run download 53159622250 --dir benchmarks/work/exp_slim/ci-bin/h264-stripe --name h264-stripe-musl
 ```
 
 ## Tests unitarios ligeros
@@ -196,14 +201,44 @@ python3 scripts/slim_decoder_metrics.py iso --ffmpeg ffmpeg --width 1280 --heigh
 
 El script de validación usa `--decoder-bin ffmpeg` explícito para el baseline y `--decoder-bin <artifact>` para slim, de modo que no depende de que exista o no `bin/h264-stripe-dec`. No ejecuta descargas, compilaciones ni benchmarks desde este subagente.
 
-## Validación local serializada: PENDIENTE
+## Validación local serializada: COMPLETADA
 
-No se ejecutaron `cargo build/test`, release, musl, benchmarks ni validaciones locales pesadas en este subagente (solo CI remota y verificación de artifacts). La validación local previa sobre `bdd30dc` encontró el primer fallo de framing (SPS/PPS colgantes de 35 bytes); la reproducción del orquestador sobre `eb4131d` encontró el segundo fallo real: `av_parser_parse2` quedaba en EOF tras el flush `NULL,0` de cada chunk y el chunk 1 devolvía `used=0/out_size=0` (98181 bytes restantes). El orquestador debe repetir la validación con el artifact de `6dc6f88` (`h264-stripe-dec` SHA256 `7d63fbc26b43924509f03a68241796a64bbac4444b7900ddb3d2dabdfdbdb3f4`) ejecutando de forma serializada `scripts/run_slim_decoder_validation.sh` (por defecto fase corta + fase larga) y completar aquí:
-- reproducción del bug de framing por chunks (`scripts/repro_slim_decoder_chunk_bug.sh`: `fixed` vinculante y `legacy` informativo por separado; 240 frames, mismo PID, bit-exacto vs FFmpeg); comando exacto mínimo:
-  `python3 scripts/slim_decoder_protocol_test.py --decoder-bin benchmarks/work/exp_slim/ci-bin/h264-stripe-dec --ffmpeg ffmpeg --chunked-case stress_motion_720p_mid_chunked_fixed:/home/luis/mis-repos/h264-stripe/benchmarks/work/yt_lite/asset:48:fixed`
-- bit-exactitud frame a frame vs FFmpeg n6.1.6 en `stress_motion_720p`, `norm_720p`, `stress_motion_1080p` (full y `mid`);
-- transiciones 720p→720p (mismo PID) y reinicio por geometría (PID nuevo);
-- modo `text` aprobado (transparente/dinámico, región `0,16,480,32`, plantilla `EN VIVO · #{chunk} · {time}`, deblock idc2) y `blink` adicional; aislamiento cero en 8 zonas;
-- fase larga de 120 s (`loop=12`) sobre el asset base 720p: salida baseline vs slim bit-exacta o píxeles, 2880 frames / 60 keyframes / intervalos 2 s / decode limpio;
-- RSS/PSS pico y estable, `encode_ms` mediana/p95/máx y deriva entre chunks/loops;
-- cualquier incidencia/ajuste de flags o del protocolo.
+Evidencia real registrada por el orquestador en `benchmarks/work/exp_slim/local-5b3cb46/run.log` y `benchmarks/work/exp_slim/local-5b3cb46/reports/` (ignorados por Git), sobre el commit `5b3cb4631d58f6c72e53b94935bce7e8ab8afa15` y los artifacts finales de CI `exp-build` `53159622250` / `build-slim-decoder` `53159622310`:
+- `h264-stripe` (Rust) SHA256 `a63ac4848fc9c3e91e731ca4f39b535b8d5703280f9e120b477f35e89c55b325`.
+- `h264-stripe-dec` (wrapper C musl estático) SHA256 `7d63fbc26b43924509f03a68241796a64bbac4444b7900ddb3d2dabdfdbdb3f4`.
+- Entorno: FFmpeg/ffprobe 6.1.6, x264 parcheado SHA256 `5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64`, nproc=2.
+
+Los dos fallos previos y sus fixes (`bdd30dc` → `e696373`; `eb4131d` → `6dc6f88`) se mantienen documentados arriba; la validación final sobre `5b3cb46` pasó todas las pruebas.
+
+### Protocolo HSD1, reproducción y transiciones
+- `fixed` independiente (240 frames, 5 chunks de 48, mismo PID, `ALL_BIT_EXACT`): SHA256 de frames `fae4fdb973958e9e648b133df7ef995d52bf11317959744b8c13750725e8c231`.
+- `legacy` también decodifica sin error con el wrapper final gracias al filtrado de paquetes sin VCL (SHA256 de frames `fae4fdb9…`, mismo PID), pero `fixed` sigue siendo el framing de integración y el vinculante.
+- Full y `mid` de `stress_motion_720p`, `norm_720p` y `stress_motion_1080p`: 240 frames bit-exactos vs FFmpeg en todos los casos; transición 720p→720p reutiliza PID y los cambios de geometría 720p↔1080p reinician PID correctamente; `ALL_BIT_EXACT`.
+- Chunked `fixed` en `norm_720p` y `stress_motion_1080p`: 240 frames, 5 chunks de 48, mismo PID dentro de cada pista, bit-exactos.
+
+### Splice corto y aislamiento
+- Baseline `--decoder-bin ffmpeg` vs slim `--decoder-bin <artifact>`: `BIT_EXACT_FILE` en `noop`, `blink` y `text` para los tres fixtures (`stress_motion_720p`, `norm_720p`, `stress_motion_1080p`).
+- Modo `text` real: `--text-bg transparent --dynamic-text --deblock-idc2 --region 0,16,480,32 --text 'EN VIVO · #{chunk} · {time}'`, misma plantilla en baseline y slim.
+- Aislamiento en 8 zonas (`top/bot` × `guard/strict` × `Y/C`) para `blink` y `text` en los tres fixtures: `max_abs=0`, `frames_con_diff=0`, `nonzero=0`, `PSNR=inf`, `ALL_ZERO_8_ZONES`.
+
+### Fase larga 120 s (`--loop 12`) sobre asset base 720p
+- Baseline FFmpeg y slim: archivos de salida idénticos `BIT_EXACT_FILE` (SHA256 `4060b318225464a4574daeccb07e7cd865a128d89cfb98dbb2d48fece9d9d633` ambos).
+- `stream-check`: 2880 frames, 60 keyframes, primer keyframe en frame 0, intervalo observado 48 frames = 2.0 s, decode limpio con `ffmpeg -v error -f null -` y `ffprobe` sin errores (`decode_ok=True`, `probe_ok=True`, `STREAM_OK`).
+
+| métrica (fase larga, 60 chunks / 12 loops) | Baseline FFmpeg | Slim | Delta slim vs baseline |
+|---|---:|---:|---:|
+| wall (s) | 29.222 | 26.245 | -2.977 s |
+| encode_ms min / mediana / p95 / max | 374.10 / 505.10 / 595.30 / 625.40 | 366.90 / 412.25 / 531.30 / 568.30 | mediana -92.85 ms |
+| RSS pico monitor (kB) | 62,540 (~61.07 MiB / 64.04 MB) | 19,052 (~18.61 MiB / 19.51 MB) | -43,488 kB (~-42.47 MiB / -44.53 MB, -69.5%) |
+| RSS mediana monitor (kB) | 62,136 (~60.68 MiB / 63.63 MB) | 18,940 (~18.50 MiB / 19.39 MB) | — |
+| PSS pico monitor (kB) | 59,204 (~57.82 MiB / 60.62 MB) | 18,429 (~18.00 MiB / 18.87 MB) | — |
+| PSS mediana monitor (kB) | 58,787 (~57.41 MiB / 60.20 MB) | 18,334 (~17.90 MiB / 18.77 MB) | — |
+| media encode_ms por loop, primer → último (deriva) | 486.12 → 478.18 (-7.94 ms) | 442.48 → 432.10 (-10.38 ms) | — |
+| rango / máx salto entre medias de loop (ms) | 20.74 / 18.42 | 20.02 / 20.02 | — |
+
+Nota de unidades: el monitor reporta `kB` de `/proc` (KiB, 1024 bytes); se muestran ambos, MiB (1024²) y MB decimales (10⁶), para evitar la confusión habitual.
+
+### Recomendación y límites
+- **Recomendación: ACEPTAR slim para integración, sujeto a prueba combinada.**
+- Limitaciones vigentes: `HSD1` solo decodifica Annex B H.264 8-bit 4:2:0 (`yuv420p`); no demuxea contenedores ni audio (esos caminos siguen en FFmpeg CLI). La persistencia es solo para chunks/loops de igual geometría/formato; un cambio de geometría/formato reinicia el proceso de forma controlada y no se promete persistencia entre pistas incompatibles.
+- Emisión RTMP/YouTube no evaluada ni declarada en esta validación.
