@@ -1,4 +1,4 @@
-use crate::sha256::sha256_file_hex;
+use crate::sha256::{sha256_file_hex, sha256_hex};
 use crate::Result;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -8,6 +8,9 @@ use std::time::Duration;
 
 pub const X264_COMMIT: &str = "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee";
 pub const X264_PATCH_REL: &str = "patches/x264-strict-vertical-bounds.patch";
+/// Parche embebido en el binario: evita rutas de compilación como `/src/patches`
+/// en artefactos CI que luego se ejecutan en otro directorio/máquina.
+pub const X264_PATCH_BYTES: &[u8] = include_bytes!("../patches/x264-strict-vertical-bounds.patch");
 pub const RC_LOOKAHEAD: u32 = 40;
 pub const MID_PRESETS: [&str; 4] = ["medium", "faster", "veryfast", "superfast"];
 
@@ -139,14 +142,55 @@ pub fn resolve_x264_bin_with(cli: Option<&Path>, env_value: Option<&str>, defaul
     default.to_path_buf()
 }
 
-pub fn resolve_x264_bin(cli: Option<&Path>) -> PathBuf {
-    let env = std::env::var("H264_STRIPE_X264").ok();
-    let default = PathBuf::from("bin/x264-stripe-enc");
-    resolve_x264_bin_with(cli, env.as_deref(), &default)
+fn resolve_existing_candidate(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
 }
 
+/// Precedencia CLI > env > relativo al ejecutable > `bin/x264-stripe-enc`
+/// (relativo al cwd/proyecto). Sin rutas absolutas de compilación.
+pub fn resolve_x264_bin(cli: Option<&Path>) -> PathBuf {
+    if let Some(p) = cli {
+        if !p.as_os_str().is_empty() {
+            return p.to_path_buf();
+        }
+    }
+    if let Ok(v) = std::env::var("H264_STRIPE_X264") {
+        if !v.is_empty() {
+            return PathBuf::from(v);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("x264-stripe-enc"));
+            candidates.push(dir.join("bin").join("x264-stripe-enc"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("bin").join("x264-stripe-enc"));
+            }
+        }
+    }
+    candidates.push(PathBuf::from("bin/x264-stripe-enc"));
+    resolve_existing_candidate(&candidates).unwrap_or_else(|| PathBuf::from("bin/x264-stripe-enc"))
+}
+
+/// Ruta relativa al ejecutable/proyecto para inspección; el hash que se
+/// registra en el manifiesto se calcula sobre `X264_PATCH_BYTES` embebido.
 pub fn default_patch_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(X264_PATCH_REL)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(X264_PATCH_REL);
+            if cand.is_file() { return cand; }
+            if let Some(parent) = dir.parent() {
+                let cand = parent.join(X264_PATCH_REL);
+                if cand.is_file() { return cand; }
+            }
+        }
+    }
+    PathBuf::from(X264_PATCH_REL)
+}
+
+pub fn embedded_patch_sha256() -> String {
+    sha256_hex(X264_PATCH_BYTES)
 }
 
 pub fn encoder_metadata(kind: EncoderKind, bin: Option<&Path>) -> Result<(Option<String>, Option<String>, Option<String>)> {
@@ -158,11 +202,7 @@ pub fn encoder_metadata(kind: EncoderKind, bin: Option<&Path>) -> Result<(Option
                 return Err(format!("x264 binario no existe: {}", bin.display()));
             }
             let bin_hash = sha256_file_hex(bin)?;
-            let patch = default_patch_path();
-            if !patch.is_file() {
-                return Err(format!("falta parche x264: {}", patch.display()));
-            }
-            let patch_hash = sha256_file_hex(&patch)?;
+            let patch_hash = embedded_patch_sha256();
             Ok((Some(bin_hash), Some(patch_hash), Some(X264_COMMIT.to_string())))
         }
     }
@@ -372,6 +412,13 @@ mod tests {
         assert_eq!(resolve_x264_bin_with(None, Some("/env/x"), default), PathBuf::from("/env/x"));
         assert_eq!(resolve_x264_bin_with(None, Some(""), default), PathBuf::from("/def/x264"));
         assert_eq!(resolve_x264_bin_with(None, None, default), PathBuf::from("/def/x264"));
+    }
+
+    #[test]
+    fn embedded_patch_hash_matches_repo_patch_and_has_no_build_path() {
+        assert_eq!(embedded_patch_sha256(), "584fef60abcf44895ddc946cc88affde04387cfed12bd72f2c177ad6e9739920");
+        assert!(!X264_PATCH_REL.starts_with('/'));
+        assert!(!String::from_utf8_lossy(X264_PATCH_BYTES).contains("/src/patches"));
     }
 
     #[test]

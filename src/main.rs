@@ -7,7 +7,7 @@ use h264_stripe::Result;
 use std::path::PathBuf;
 
 fn usage() {
-    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> --stripe-y <px> --stripe-h <px> [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--decoder-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--audio <archivo.aac>] [--mux-engine ffmpeg|rust] [--mux-format flv|mp4|ts] [--no-deblock|--deblock-idc2] [--mid-preset medium|faster|veryfast|superfast] [--mid-rc-lookahead N] [--chunk-frames N] [--loop N] [--dynamic-text] [--rand-seed <u64>] [--loop-audio] [--telemetry] [--no-pacing]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]\n\nOpciones de splice destacadas:\n  --rand-seed <u64>  Semilla reproducible de {{rand10}} (A-Z0-9, 10 chars; sin seed usa reloj+PID).\n                     {{rand10}} se expande por cada chunk global de 2 s (también en cada --loop)\n                     aunque no se pase --dynamic-text.\n  --loop-audio       Solo con --mux-engine rust: al EOF de ADTS rebobina el mismo archivo y\n                     valida que la AudioSpecificConfig coincida; no reemite AACPacketType=0.\n                     Granularidad 44.1 kHz: 431 tramas*1024/44100 ≈10.0078 s por cada 10 s.");
+    eprintln!("h264-stripe — H.264 stripe prepare/splice/inspect/bench\n\nUso:\n  h264-stripe inspect (--input <archivo> | --asset-dir <dir>) [--json]\n  h264-stripe prepare --input <src> --asset-dir <dir> [--editable y:h[,y:h...]] [--total-bitrate-kbps N] [--editable-weight F] [opciones]\n  h264-stripe splice --asset-dir <dir> --out <archivo|-> [--encoder ffmpeg|x264-patched] [--x264-bin <ruta>] [--decoder-bin <ruta>] [--mode noop|text|blink] [--region x,y,w,h] [--text ...] [--text-bg opaque|transparent] [--text-outline] [--mux-audio] [--audio <archivo.aac>] [--mux-engine ffmpeg|rust] [--mux-format flv|mp4|ts] [--no-deblock|--deblock-idc2] [--mid-preset medium|faster|veryfast|superfast] [--mid-rc-lookahead N] [--chunk-frames N] [--loop N] [--dynamic-text] [--rand-seed <u64>] [--loop-audio] [--telemetry] [--no-pacing]\n  h264-stripe bench --fixture <mp4> --stripe-y <px> --stripe-h <px> [--runs N] [--report <md>]\n  h264-stripe bench-route2 --fixture <mp4> --confirm-fixture <mp4> --x264-bin <bin> [--runs N] [--report <md>]\n\nOpciones de prepare destacadas:\n  --editable y:h[,y:h...]  Franjas editables en píxeles codificados (y,h múltiplos de 16,\n                           ordenados, sin solape). Por defecto 128:64 (3 franjas clásicas).\n  --stripe-y N --stripe-h M  Alias legacy de --editable N:M.\n  --total-bitrate-kbps N   Bitrate total de vídeo repartido entre coded_h/16 filas.\n  --editable-weight F      Peso relativo de filas editables frente a buffers (def 1.0).\n  --bitrate N              Alias legacy: si no hay --total-bitrate-kbps, se usa como total.\n\nOpciones de splice destacadas:\n  --rand-seed <u64>  Semilla reproducible de {{rand10}} (A-Z0-9, 10 chars; sin seed usa reloj+PID).\n                     {{rand10}} se expande por cada chunk global de 2 s (también en cada --loop)\n                     aunque no se pase --dynamic-text.\n  --loop-audio       Solo con --mux-engine rust: al EOF de ADTS rebobina el mismo archivo y\n                     valida que la AudioSpecificConfig coincida; no reemite AACPacketType=0.\n                     Granularidad 44.1 kHz: 431 tramas*1024/44100 ≈10.0078 s por cada 10 s.");
 }
 
 fn need<'a>(args: &'a [String], i: &mut usize, flag: &str) -> Result<&'a str> {
@@ -31,8 +31,27 @@ fn parse_region_flex(s: &str) -> Result<Region> {
     }
 }
 
+fn parse_editable_ranges(s: &str) -> Result<Vec<(u32, u32)>> {
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            return Err("--editable: rango vacío".into());
+        }
+        let (y, h) = p.split_once(':').ok_or_else(|| format!("--editable inválido '{p}' (use y:h)"))?;
+        let y = y.trim().parse::<u32>().map_err(|_| format!("--editable y inválido '{p}'"))?;
+        let h = h.trim().parse::<u32>().map_err(|_| format!("--editable h inválido '{p}'"))?;
+        out.push((y, h));
+    }
+    if out.is_empty() {
+        return Err("--editable: se requiere al menos un rango y:h".into());
+    }
+    Ok(out)
+}
+
 fn cmd_prepare(args: &[String]) -> Result<()> {
     let mut input=None; let mut asset=None; let mut yy=None; let mut hh=None;
+    let mut editable_arg: Option<Vec<(u32, u32)>> = None;
     let mut opts = PrepareOptions::default_for("", "", 0, 0);
     let mut i=0;
     while i<args.len() {
@@ -41,6 +60,14 @@ fn cmd_prepare(args: &[String]) -> Result<()> {
             "--asset-dir" => asset=Some(PathBuf::from(need(args,&mut i,"--asset-dir")?)),
             "--stripe-y" => yy=Some(need(args,&mut i,"--stripe-y")?.parse::<u32>().map_err(|_| "--stripe-y inválido")?),
             "--stripe-h" => hh=Some(need(args,&mut i,"--stripe-h")?.parse::<u32>().map_err(|_| "--stripe-h inválido")?),
+            "--editable" => editable_arg=Some(parse_editable_ranges(need(args,&mut i,"--editable")?)?),
+            "--total-bitrate-kbps" => {
+                let n=need(args,&mut i,"--total-bitrate-kbps")?.parse::<u32>().map_err(|_| "--total-bitrate-kbps inválido")?;
+                opts.total_bitrate_kbps=Some(n);
+            }
+            "--editable-weight" => {
+                opts.editable_weight=need(args,&mut i,"--editable-weight")?.parse::<f32>().map_err(|_| "--editable-weight inválido")?;
+            }
             "--fps" => opts.fps=need(args,&mut i,"--fps")?.parse::<u32>().map_err(|_| "fps inválido")?,
             "--gop" => opts.gop=need(args,&mut i,"--gop")?.parse::<u32>().map_err(|_| "gop inválido")?,
             "--audio-bitrate" => opts.audio_bitrate=need(args,&mut i,"--audio-bitrate")?.to_string(),
@@ -66,12 +93,26 @@ fn cmd_prepare(args: &[String]) -> Result<()> {
     }
     opts.input=input.ok_or("prepare: falta --input")?;
     opts.asset_dir=asset.ok_or("prepare: falta --asset-dir")?;
-    opts.stripe_y=yy.ok_or("prepare: falta --stripe-y")?;
-    opts.stripe_h=hh.ok_or("prepare: falta --stripe-h")?;
+    if editable_arg.is_some() && (yy.is_some() || hh.is_some()) {
+        return Err("prepare: use --editable o --stripe-y/--stripe-h, no ambos".into());
+    }
+    if editable_arg.is_some() {
+        opts.editable = editable_arg;
+    } else if yy.is_some() || hh.is_some() {
+        let y = yy.ok_or("prepare: falta --stripe-y")?;
+        let h = hh.ok_or("prepare: falta --stripe-h")?;
+        opts.stripe_y = y;
+        opts.stripe_h = h;
+        opts.editable = Some(vec![(y, h)]);
+    }
     let m=prepare(&opts)?;
-    eprintln!("prepare OK: {} frames, {}x{} codificado {}x{} crop_bottom={} level={} deblock_idc={} encoder={} strict={}",
-        m.frame_count, m.logical_w, m.logical_h, m.coded_w, m.coded_h, m.crop_bottom, m.level, m.deblock_idc, m.encoder, m.strict_vertical_bounds);
-    for st in &m.stripes { eprintln!("  franja {}: {} ({}x{}, mb_y={}, first_mb={})", st.name, st.file, st.visible_h, st.visible_h, st.mb_y, st.first_mb); }
+    eprintln!("prepare OK: {} frames, {}x{} codificado {}x{} crop_bottom={} level={} deblock_idc={} encoder={} strict={} total_video_kbps={} editable_weight={}",
+        m.frame_count, m.logical_w, m.logical_h, m.coded_w, m.coded_h, m.crop_bottom, m.level, m.deblock_idc, m.encoder, m.strict_vertical_bounds,
+        m.total_video_kbps.unwrap_or(0), m.editable_weight.unwrap_or(1.0));
+    for st in &m.stripes {
+        eprintln!("  franja {} [{}]: {} (y={} h={} visible_h={} mb_y={} first_mb={} bitrate={} kbps)",
+            st.id, st.role.as_str(), st.file, st.y, st.h, st.visible_h, st.mb_y, st.first_mb, st.bitrate_kbps.unwrap_or(0));
+    }
     Ok(())
 }
 

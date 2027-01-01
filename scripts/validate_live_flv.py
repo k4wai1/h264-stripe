@@ -102,7 +102,8 @@ def main():
     # 4. Telemetría.
     pat = re.compile(
         r"^\[telemetry\] chunk=(\d+) encode_ms=([\d.]+) bytes=(\d+) chunk_kbps=([\d.]+) "
-        r"rss_rust_mb=([\d.]+) rss_x264_mb=([\d.]+) rss_dec_mb=([\d.]+)$"
+        r"rss_rust_mb=([\d.]+) rss_x264_mb=([\d.]+) rss_dec_mb=([\d.]+)"
+        r"(?: n_edit=(\d+) rss_dec_total_mb=([\d.]+))?"
     )
     rows = []
     with open(args.telemetry, "r", encoding="utf-8", errors="replace") as f:
@@ -117,6 +118,8 @@ def main():
                     "rss_rust_mb": float(m.group(5)),
                     "rss_x264_mb": float(m.group(6)),
                     "rss_dec_mb": float(m.group(7)),
+                    "n_edit": int(m.group(8)) if m.group(8) is not None else None,
+                    "rss_dec_total_mb": float(m.group(9)) if m.group(9) is not None else None,
                 })
     expected_chunks = args.expected_loops * 5
     if len(rows) != expected_chunks:

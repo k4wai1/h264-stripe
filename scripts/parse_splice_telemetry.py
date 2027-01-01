@@ -18,6 +18,7 @@ TELEM_RE = re.compile(
     r"\[telemetry\]\s+chunk=(\d+)\s+encode_ms=([0-9.]+)\s+bytes=(\d+)\s+"
     r"chunk_kbps=([0-9.]+)\s+rss_rust_mb=([0-9.]+)\s+"
     r"rss_x264_mb=([0-9.]+)\s+rss_dec_mb=([0-9.]+)"
+    r"(?:\s+n_edit=(\d+)\s+rss_dec_total_mb=([0-9.]+))?"
 )
 
 
@@ -50,6 +51,8 @@ def main():
                     "rss_rust_mb": float(m.group(5)),
                     "rss_x264_mb": float(m.group(6)),
                     "rss_dec_mb": float(m.group(7)),
+                    "n_edit": int(m.group(8)) if m.group(8) is not None else None,
+                    "rss_dec_total_mb": float(m.group(9)) if m.group(9) is not None else None,
                 })
     summary = {"chunks": len(rows)}
     if args.expect_chunks is not None and len(rows) != args.expect_chunks:
