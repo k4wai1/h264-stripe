@@ -135,11 +135,23 @@ ldd benchmarks/work/exp_flv/ci-bin/h264-stripe || true
 - x264 parcheado (sin recompilar; `bin/x264-stripe-enc`):
   `5b7dad2e05877ebca20bc54989a0639a5a544923076a2d29ecf62c81c126df64`
   (coincide con el SHA esperado).
-- CI run ID: PENDIENTE
-- CI commit: PENDIENTE
-- Artifact `dist/h264-stripe` SHA256: PENDIENTE
-- Artifact `dist/h264-stripe` tamaño: PENDIENTE
-- `file`/`ldd` del artifact: PENDIENTE
+- CI run ID (verde): `53155206735` (`exp-build`, branch `exp/rust-flv-muxer`)
+- CI commit: `c733eaac0e8919d47852d3a134bfa409abae6293`
+- Artifact `dist/h264-stripe` SHA256:
+  `4f8c382ed8ed459562dd83c4b690461230e9439acd03207a3855a15f393774a7`
+  (verificado con `sha256sum -c SHA256SUMS`: `h264-stripe: OK`)
+- Artifact `dist/h264-stripe` tamaño: `1049384` bytes
+- `file` del artifact: `ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=761bf70bb03ceb851e93ee1a11dd5707d88c88ae, stripped`
+- `ldd` del artifact: `ldd (0x7f7c1459d000)` (sin librerías dinámicas; `ldd` devuelve esa salida propia para binario estático)
+- Artifact descargado en `benchmarks/work/exp_flv/ci-bin/h264-stripe` (no ejecutado).
+- Hashes SHA256 de fuentes de esta fase:
+  - `src/flv.rs`: `bb2299e5a5e5cc034f847f2ddfb260ba14921fa27ee39ac276540ced47a7c817`
+  - `src/splice.rs`: `e8359881a453574358953cc94dd8d7aca77fd4c563460ba22bb7dc11edd1c846`
+  - `src/main.rs`: `87f8552d7555194a563a5a0e6fd1c36eceb5f8812c831da230776a9cceaf8386`
+  - `src/lib.rs`: `6b124cf19607f3fd784bd8980762bc12792990903b21f70a0e87ebc68f63bf71`
+  - `src/encoder.rs`: `914a0133bf41aebaef6512b707b1ff216acbc007190f2277db132ef132fd7173`
+  - `scripts/validate_rust_flv.py`: `eb2c8517a7f562b5e8b807ede50a108823e04c09d583514498e086b100a13bcd`
+  - `.github/workflows/exp-build.yml`: `44b2425ed35a5b71e1f2789ece2478c825232c0464d7d9a6707995a8b1d3d29d`
 
 ## Validación local serializada: PENDIENTE
 
