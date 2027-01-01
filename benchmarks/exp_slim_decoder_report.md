@@ -7,6 +7,8 @@ Commits de esta fase:
 - `c50d378` — adaptador Rust, wrapper C, workflows y scripts de validación.
 - `44fa8411e7bfe506a557b45e60a1763ad3116f13` — corrección de préstamo en el contador de frames por chunk (CI verde).
 - `9e1e22035eee82259259c9d75533901aaba075af` — informe inicial y artifacts finales verificados de `exp-build`/`build-slim-decoder`.
+- `bdd30dc467f3b6747c31b818887b7a57bd5e94f9` — assets base 720p de solo lectura, modo `text` aprobado y fase larga 120 s.
+- `e696373` — corrección del framing por chunks (bug real detectado en validación local) y filtrado de paquetes parser sin VCL; tests de framing.
 
 No se tocaron `route1_report.md`, `route2_report.md`, `route2_asm_report.md`, `main`, `hola`, tags, PRs, `YT_KEY` ni YouTube. No se recompiló x264.
 
@@ -46,6 +48,25 @@ Binario: `h264-stripe-dec`, sin argumentos, habla por stdin/stdout (stderr hered
 - `--decoder-bin ffmpeg` (o `H264_STRIPE_DEC=ffmpeg`) fuerza el backend legacy.
 - El adaptador nunca escribe en `bin/` ni en el symlink local; el artifact CI se descarga a `benchmarks/work/exp_slim/ci-bin/` (ignorado por Git).
 
+## Bug real de framing por chunks (detectado en validación local sobre `bdd30dc`)
+
+Evidencia local (run `local-bdd30dc`, `reports/stress_motion_720p_blink_slim/stderr.log`): el protocolo con pista completa (`mid.h264` entero en un DATA) daba `ALL_BIT_EXACT`, pero al dividir `mid.h264` en chunks de 48 frames el primer `blink` slim fallaba antes del primer encode con:
+`[h264] missing picture in access unit with size 35` / `[h264] no frame!` / `avcodec_send_packet: Invalid data found when processing input`.
+
+Causa raíz confirmada sobre `benchmarks/work/yt_lite/asset/mid.h264`:
+- Entre la VCL del frame 47 y la VCL del frame 48 hay exactamente 35 bytes: SPS (26 bytes, tipo 7) + PPS (9 bytes, tipo 8) del IDR 48.
+- El framing antiguo de `PersistentMidChunks::read_chunk` cortaba el chunk 0 en `frames[48].offset` (inicio de la VCL 48), dejando esos SPS/PPS colgando al final del chunk 0; los chunks siguientes repetían `data[..header_len]` + span de 48 frames, dejando igualmente el SPS/PPS del siguiente IDR al final.
+- Al hacer `DATA_FLAG_END_OF_CHUNK`, `flush_parser()` entregaba al wrapper ese access unit de 35 bytes sin ninguna NAL VCL; `feed_packet()` lo pasaba a `avcodec_send_packet`, que lo rechaza con `AVERROR_INVALIDDATA` ("missing picture in access unit").
+- Además `read_chunk` hacía `dec.flush()` por chunk si faltaban frames, lo que reiniciaba el códec y contradecía la persistencia.
+
+Correcciones en `e696373`:
+- `src/splice.rs`: `mid_chunk_byte_range` parte el stream en fronteras de VCL: el chunk 0 empieza en 0; cada chunk siguiente empieza al terminar la última VCL del anterior (incluyendo el prefijo SPS/PPS/AUD/SEI del siguiente IDR) y termina al terminar su última VCL. La concatenación de chunks `fixed` reproduce exactamente `mid.h264`; no quedan prefijos no-VCL colgando al final.
+- `src/splice.rs`: eliminado el `dec.flush()` por chunk; `read_chunk` exige exactamente `count` frames y falla si faltan/sobran (stream bf=0). Los loops no hacen FLUSH: `rewind_loop()` solo reinicia el índice de frames manteniendo el estado del códec; `finish_track()` hace un único FLUSH al final de la pista (verifica 0 frames extra) y `close()` cierra con `Q`.
+- `tools/h264-stripe-dec.c` + `tools/h264_stripe_dec_framing.h`: `packet_has_vcl()` detecta NALs VCL (tipos 1..5); `feed_packet()` filtra paquetes del parser sin VCL (solo SPS/PPS/AUD/SEI, típicos de un flush en frontera de chunk) antes de `avcodec_send_packet`; los paquetes con VCL siguen enviándose y cualquier error de avcodec se propaga sin ignorarse. `decode_bytes()` añade guarda de no-progreso del parser.
+- Tests: 3 tests unitarios Rust de `mid_chunk_byte_range` (partición en VCL, 240 frames/48, rechazo de rangos inválidos) ejecutados en `exp-build`; test C `tools/test_h264_stripe_dec_framing.c` ejecutado en `build-slim-decoder`; `scripts/slim_decoder_protocol_test.py` acepta `--chunked-case ...:fixed|legacy` y `scripts/repro_slim_decoder_chunk_bug.sh` reproduce ambos framings por chunks contra FFmpeg con el mismo PID. La validación completa ejecuta los casos chunked `legacy` y `fixed`.
+
+Estado: el framing `legacy` (bug) y `fixed` deben repetirse localmente por el orquestador con el artifact nuevo; no se declara resuelto localmente hasta esa repetición.
+
 ## Build CI (solo GitHub Actions)
 
 Workflows:
@@ -55,17 +76,25 @@ Workflows:
   Enlaza `h264-stripe-dec` con `cc -static` contra las libs estáticas musl, aplica `strip --strip-all`, verifica `file` estático, ausencia de `glibc|ld-linux|libc.so.6`, `ldd`, ausencia de `PT_INTERP` (`readelf -l`), genera `dist/SHA256SUMS` y sube artifact `h264-stripe-dec-musl` (`dist/h264-stripe-dec`, `dist/SHA256SUMS`). No compila x264.
 - Verificación CI registrada: `x86 assembler: nasm` (NASM 2.16.03), objetos `X86ASM` de `libavcodec/x86` generados y comprobados con `find`.
 
-### Resultados CI (commit `9e1e22035eee82259259c9d75533901aaba075af`)
+### Resultados CI (commits `bdd30dc` y `e696373`)
 
-| workflow | run ID | estado | artifact |
-|---|---:|---|---|
-| `exp-build` | `53155570670` | success | `h264-stripe-musl` |
-| `build-slim-decoder` | `53155570663` | success | `h264-stripe-dec-musl` |
+| commit | workflow | run ID | estado | artifact |
+|---|---|---:|---|---|
+| `bdd30dc467f3b6747c31b818887b7a57bd5e94f9` | `exp-build` | `53156463502` | success | `h264-stripe-musl` |
+| `bdd30dc467f3b6747c31b818887b7a57bd5e94f9` | `build-slim-decoder` | `53156463434` | success | `h264-stripe-dec-musl` |
+| `e696373` | `exp-build` | `53157724540` | success | `h264-stripe-musl` |
+| `e696373` | `build-slim-decoder` | `53157724583` | success | `h264-stripe-dec-musl` |
 
-Los artifacts locales se descargaron de nuevo desde estos runs finales (headSha `9e1e22035eee82259259c9d75533901aaba075af`) y se verificaron con `sha256sum -c`, `file` y `ldd`. Sus SHA256 y tamaños coinciden exactamente con los de los runs previos `53155196524`/`53155196521` (commit `44fa8411e7bfe506a557b45e60a1763ad3116f13`):
-- `h264-stripe-dec`: `98b32e501ed08b2a7c0ac8e49f289dbe91bef8324f5a1eeeecfd064d787dba9f`, 1,631,680 bytes.
-- `h264-stripe`: `d11a0abe2673a566599da8b3184f08c8f0216859257fbc1025f0c40834a045b6`, 1,041,192 bytes.
-El binario Rust no cambió, por lo que se mantiene el mismo artefacto verificado.
+Runs anteriores registrados: `9e1e220` → `exp-build` `53155570670`, `build-slim-decoder` `53155570663`; `44fa841` → `53155196524`/`53155196521`.
+
+Los artifacts de `bdd30dc` mantenían los hashes de `9e1e220` (`h264-stripe-dec` `98b32e501ed08b2a7c0ac8e49f289dbe91bef8324f5a1eeeecfd064d787dba9f`; `h264-stripe` `d11a0abe2673a566599da8b3184f08c8f0216859257fbc1025f0c40834a045b6`). Tras la corrección de framing de `e696373` cambian ambos binarios; los artifacts finales se descargaron de los runs `53157724540`/`53157724583` en `benchmarks/work/exp_slim/ci-bin/` y se verificaron con `sha256sum -c`, `file` y `ldd`:
+
+| artifact | archivo local | bytes | SHA256 | file/ldd |
+|---|---|---:|---|---|
+| `h264-stripe-dec-musl` | `benchmarks/work/exp_slim/ci-bin/h264-stripe-dec` | 1,631,680 | `fc6f5cff503a810d7ef1e923ad0395836ff868fe6682a4d58bea4949bb69432a` | ELF 64-bit LSB executable, x86-64, statically linked, stripped; `ldd`: Not a valid dynamic program; sin glibc/PT_INTERP |
+| `h264-stripe-musl` | `benchmarks/work/exp_slim/ci-bin/h264-stripe/h264-stripe` | 1,041,192 | `8626b00815ef887eae52a207b34d3633eb7cc79e4f4f81b46bf608240727faee` | ELF 64-bit LSB pie executable, static-pie linked, stripped; sin glibc/PT_INTERP |
+
+`sha256sum -c SHA256SUMS` OK para ambos. Zip del artifact `h264-stripe-dec-musl`: 592,289 bytes; `h264-stripe-musl`: 517,865 bytes. En CI de `e696373`: `exp-build` ejecutó 40 tests lib OK (incluidos los tests nuevos `splice::tests::mid_chunk_*`); `build-slim-decoder` ejecutó `test_h264_stripe_dec_framing: OK` y generó objetos `X86ASM` con NASM 2.16.03.
 
 Fuente FFmpeg:
 - versión: `n6.1.6` (tarball oficial `ffmpeg-6.1.6.tar.xz`)
@@ -84,11 +113,11 @@ Artifacts descargados y verificados en `benchmarks/work/exp_slim/ci-bin/` (ignor
 Comandos CI usados:
 ```bash
 gh run list --branch exp/slim-decoder
-gh run watch 53155570670 --exit-status
-gh run watch 53155570663 --exit-status
-gh run view 53155570663 --log
-gh run download 53155570663 --dir benchmarks/work/exp_slim/ci-bin --name h264-stripe-dec-musl
-gh run download 53155570670 --dir benchmarks/work/exp_slim/ci-bin/h264-stripe --name h264-stripe-musl
+gh run watch 53157724540 --exit-status
+gh run watch 53157724583 --exit-status
+gh run view 53157724583 --log
+gh run download 53157724583 --dir benchmarks/work/exp_slim/ci-bin --name h264-stripe-dec-musl
+gh run download 53157724540 --dir benchmarks/work/exp_slim/ci-bin/h264-stripe --name h264-stripe-musl
 ```
 
 ## Tests unitarios ligeros
@@ -99,11 +128,14 @@ gh run download 53155570670 --dir benchmarks/work/exp_slim/ci-bin/h264-stripe --
 - round-trip y bytes exactos de `C`/`D`/`F`/`Q` y cabeceras `F` (frame);
 - rechazo de flags/pix_fmt/reserved/geometría inválidos;
 - política pura de reinicio por cambio de geometría/formato.
+- `src/splice.rs`: `mid_chunk_byte_range` (partición por VCL, prefijos no-VCL al chunk siguiente, 240 frames/48, rangos inválidos).
+- `tools/test_h264_stripe_dec_framing.c` (CI `build-slim-decoder`): `packet_has_vcl` acepta SPS/PPS+IDR, slice 3 bytes y prefijo+slice; rechaza SPS/PPS-only, AUD/SEI-only, vacío y basura.
 
 ## Scripts y comandos para validación local (orquestador)
 
 Scripts versionados:
-- `scripts/slim_decoder_protocol_test.py`: cliente `HSD1` que compara frame a frame contra `ffmpeg -f rawvideo -pix_fmt yuv420p`, reutiliza PID en 720p→720p, reinicia en cambio de geometría (720p↔1080p) y verifica `FLUSH` sin frames extra.
+- `scripts/slim_decoder_protocol_test.py`: cliente `HSD1` que compara frame a frame contra `ffmpeg -f rawvideo -pix_fmt yuv420p`, reutiliza PID en 720p→720p, reinicia en cambio de geometría (720p↔1080p), verifica `FLUSH` sin frames extra y soporta `--chunked-case NAME:ASSET_DIR:CHUNK_FRAMES[:fixed|legacy]` dividiendo `mid.h264` según `manifest.json` con `DATA_FLAG_END_OF_CHUNK` en cada chunk y mismo PID. `legacy` reproduce el framing antiguo (SPS/PPS colgantes); `fixed` reproduce el nuevo `read_chunk`.
+- `scripts/repro_slim_decoder_chunk_bug.sh`: reproducción local versionable del bug de framing por chunks sobre el asset base 720p de solo lectura (`legacy` + `fixed`), sin builds ni benchmarks.
 - `scripts/slim_decoder_metrics.py`: `compare` (bit-exacto frame a frame de dos flujos), `iso` (8 zonas top/bot guard/estricta Y/C, PSNR, `frames_con_diff`, `max_abs_por_gop` y deriva; exige cero exacto) y `stream-check` (decode limpio con `ffmpeg -v error -f null -`, conteo de frames/keyframes con `ffprobe` y verificación de intervalo exacto de keyframes, p.ej. 2880 frames / 60 keyframes / 48 frames = 2 s).
 - `scripts/monitor_proc_tree.py`: muestrea RSS/PSS del árbol `/proc` (pico, mediana, p95, ratio pico/mediana, wall).
 - `scripts/parse_splice_telemetry.py`: parsea `[telemetry]` (`encode_ms` min/mediana/p95/máx/primero/último/deriva/rango/salto máximo, RSS por rol), `--chunks-per-loop`/`--expect-chunks` para deriva entre loops y resumen del monitor.
@@ -133,13 +165,18 @@ RUN_SHORT=0 RUN_LONG=1 LONG_LOOPS=2 ./scripts/run_slim_decoder_validation.sh
 
 Comandos individuales equivalentes:
 ```bash
-# Bit-exactitud protocolo + transición 720p->720p + reinicio geometría
+# Reproducción del bug de framing por chunks (legacy + fixed, mismo PID)
+SLIM_DEC="$PWD/benchmarks/work/exp_slim/ci-bin/h264-stripe-dec" \
+FFMPEG=ffmpeg \
+./scripts/repro_slim_decoder_chunk_bug.sh
+
+# Bit-exactitud protocolo + transición 720p->720p + reinicio geometría + chunked
 python3 scripts/slim_decoder_protocol_test.py \
   --decoder-bin benchmarks/work/exp_slim/ci-bin/h264-stripe-dec \
   --ffmpeg ffmpeg \
-  --case "stress_motion_720p:1280:720:benchmarks/work/exp_slim/local/streams/stress_motion_720p_10s.h264" \
-  --case "norm_720p:1280:720:benchmarks/work/exp_slim/local/streams/norm_720p_10s.h264" \
-  --case "stress_motion_1080p:1920:1080:benchmarks/work/exp_slim/local/streams/stress_motion_1080p_10s.h264"
+  --case "stress_motion_720p:1280:720:benchmarks/work/exp_slim/local/streams/stress_motion_720p.h264" \
+  --chunked-case "stress_motion_720p_mid_fixed:benchmarks/work/yt_lite/asset:48:fixed" \
+  --chunked-case "stress_motion_720p_mid_legacy:benchmarks/work/yt_lite/asset:48:legacy"
 
 # Comparación bit-exacta baseline ffmpeg vs slim
 python3 scripts/slim_decoder_metrics.py compare --ffmpeg ffmpeg --width 1280 --height 720 \
@@ -155,7 +192,8 @@ El script de validación usa `--decoder-bin ffmpeg` explícito para el baseline 
 
 ## Validación local serializada: PENDIENTE
 
-No se ejecutaron `cargo build/test`, release, musl, benchmarks ni validaciones locales pesadas en este subagente (solo CI remota y verificación de artifacts). El orquestador debe ejecutar de forma serializada `scripts/run_slim_decoder_validation.sh` (por defecto fase corta + fase larga) y completar aquí:
+No se ejecutaron `cargo build/test`, release, musl, benchmarks ni validaciones locales pesadas en este subagente (solo CI remota y verificación de artifacts). La validación local previa sobre `bdd30dc` encontró el bug de framing por chunks descrito arriba (protocolo con pista completa pasaba, pero `blink` slim con chunks de 48 fallaba en el primer flush con SPS/PPS colgantes de 35 bytes). El orquestador debe repetir la validación con el artifact nuevo de `e696373` (`h264-stripe-dec` SHA256 `fc6f5cff503a810d7ef1e923ad0395836ff868fe6682a4d58bea4949bb69432a`) ejecutando de forma serializada `scripts/run_slim_decoder_validation.sh` (por defecto fase corta + fase larga) y completar aquí:
+- reproducción del bug de framing por chunks (`scripts/repro_slim_decoder_chunk_bug.sh`, modos `legacy` y `fixed`, 240 frames, mismo PID, bit-exacto vs FFmpeg);
 - bit-exactitud frame a frame vs FFmpeg n6.1.6 en `stress_motion_720p`, `norm_720p`, `stress_motion_1080p` (full y `mid`);
 - transiciones 720p→720p (mismo PID) y reinicio por geometría (PID nuevo);
 - modo `text` aprobado (transparente/dinámico, región `0,16,480,32`, plantilla `EN VIVO · #{chunk} · {time}`, deblock idc2) y `blink` adicional; aislamiento cero en 8 zonas;
