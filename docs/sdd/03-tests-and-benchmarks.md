@@ -156,9 +156,9 @@ Procedimiento sobre `fixtures/stress_motion_720p_10s.mp4` (y opcionalmente 1080p
 - **N franjas y reparto (`prepare.rs`):** `editable_ranges_parse_and_validate` (rangos múltiplos de 16, ordenados, sin solape) y `build_stripe_plans`; reparto exacto por filas y peso en `allocation_720p_exact_and_rows`, `allocation_1080p_exact_68_rows`, `allocation_weight_renormalizes_buffers_and_is_exact` y `allocation_rejects_impossible_inputs`.
 - **Manifiesto v1/v2 (`manifest.rs`):** `manifest_v2_roundtrip`, `manifest_v2_parses_minimal_spec_fields`, `manifest_v1_defaults_to_ffmpeg_and_maps_mid_editable`, `manifest_v2_requires_audio_and_validates_stripe_partition` (partición contigua y `audio` obligatorio) y `manifest_v2_rejects_non_multiple_of_16_stripe`.
 - **Slots y marquee (`splice.rs`, `overlay.rs`):** `slot_arg_parse_splits_first_colon_and_rejects_invalid`, `slot_box_parse_and_validation_reject_duplicates_invalid_and_out_of_range`, `marquee_hold_scroll_hold_and_cycle_are_deterministic`, `marquee_continuity_across_chunks_and_loops_uses_global_frame` y `strict_clip_bitmap_outline_and_marquee_do_not_touch_outside_box`.
-- **Caché de glifos y `fontdue` (`overlay.rs`):** `glyph_cache_is_bounded_deterministic_and_reuses_entries` y `fontdue_raster_and_outline_if_system_font_available` (se omite si no hay fuente del sistema).
+- **Caché de glifos y `fontdue` (`overlay.rs`):** `glyph_cache_is_bounded_deterministic_and_reuses_entries`, `fontdue_raster_and_outline_if_system_font_available`, `measure_long_text_does_not_rasterize_or_fill_cache`, `paint_long_text_caches_only_visible_glyphs_and_cache_stays_bounded`, `visible_glyphs_are_not_dropped_when_cache_evicts` y `cjk_long_text_only_caches_visible_glyphs_if_font_available` (los tests `fontdue`/CJK se omiten si no hay fuente del sistema/CJK en rutas estándar; el smoke real usa una fuente externa).
 - **Integración:** `tests/pipeline.rs` cubre `prepare_noop_splice_on_fixture_720p`; el validador Python de `skills/h264-stripe-asset/SKILL.md` se ejecuta contra el asset real.
-- **Éxito:** `cargo test` verde (en la verificación local del Paso 4: 103 tests de librería + 2 de pipeline) y validador estructural con rc 0.
+- **Éxito:** `cargo test` verde (en la verificación local del Paso 4: 103 tests de librería + 2 de pipeline; tras b73c40d: 107 tests de librería + 2 de pipeline) y validador estructural con rc 0.
 
 ## 3. Benchmarks y comparación justa con FFmpeg puro
 
@@ -210,6 +210,10 @@ Reporte completo: [`benchmarks/exp_n_stripes_report.md`](../../benchmarks/exp_n_
 - `prepare` x264-patched: wall 250.0718 s (8.3357x), proyección 3:30 1750.502 s, asset 7,181,335 B; vídeo real 1822.724 kbps frente a 1800 teóricos. Cross-check FFmpeg por defecto: 236.1426 s (7.8714x), 7,210,619 B, 1830.568 kbps.
 - Smoke de 4 slots con mux Rust (`veryfast:10`, chunk 48): pasada completa de 30 s/15 chunks; `encode_ms` med/p95/máx 923.7/1031.9/1050.2 ms (primeros 10 s: 917.3/1031.9/1031.9 ms), todos < 2000 ms; monitor RSS/PSS pico 44,104/40,152 kB y telemetría de árbol 65.1 MiB.
 - Aislamiento de los 5 buffers alineando por índice de frame a 24 fps: `max_abs=0`, `changed_values=0` en 240 frames; decode FFmpeg de 10 s con `stderr` vacío.
+
+### 3.7 Smoke local con subset CJK (evidencia ignorada)
+
+Prueba local con un subconjunto real de fuente externa de 674 codepoints / 216 KiB (generado fuera de Git) y texto con >512 kanji repartido en 4 slots. Antes de `b73c40d`, los chunks 5 y 6 tardaban 2388.3 y 2301.8 ms. Con `b73c40d` (build musl): mediana/p95/máx 1064.9/1118.9/1138.4 ms, ningún chunk ≥ 2000 ms, RSS del proceso Rust 11.3–11.9 MB y wall 18.7537 s frente a 28.3793 s del caso anterior. El FLV resultante tiene el mismo SHA-256 antes y después (`71df7bf8f0016f7f8e086c4b1002cff36e2aff7d8b45df305aecb9079a5aca4b`) y la decodificación de 10 s con `ffmpeg` da `stderr` vacío. `cargo test`: 107 tests de librería + 2 de pipeline; el test CJK unitario se omite si no hay fuente CJK en rutas estándar y este smoke real usó una fuente externa. No sustituye la prueba larga en VPS.
 
 ## 4. Criterio de decisión Ruta 1 vs Ruta 2
 
