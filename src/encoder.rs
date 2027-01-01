@@ -9,6 +9,25 @@ use std::time::Duration;
 pub const X264_COMMIT: &str = "0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee";
 pub const X264_PATCH_REL: &str = "patches/x264-strict-vertical-bounds.patch";
 pub const RC_LOOKAHEAD: u32 = 40;
+pub const MID_PRESETS: [&str; 4] = ["medium", "faster", "veryfast", "superfast"];
+
+pub fn validate_mid_preset(preset: &str) -> Result<()> {
+    if MID_PRESETS.contains(&preset) {
+        Ok(())
+    } else {
+        Err(format!("mid-preset inválido '{preset}' (medium|faster|veryfast|superfast)"))
+    }
+}
+
+pub fn parse_mid_preset(s: &str) -> Result<String> {
+    validate_mid_preset(s)?;
+    Ok(s.to_string())
+}
+
+pub fn parse_mid_rc_lookahead(s: &str) -> Result<u32> {
+    s.parse::<u32>()
+        .map_err(|_| format!("mid-rc-lookahead inválido '{s}' (entero >= 0)"))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncoderKind {
@@ -52,6 +71,8 @@ pub struct X264EncodeConfig {
 
 impl X264EncodeConfig {
     pub fn args(&self, out: &Path) -> Vec<String> {
+        // Todos los parámetros estructurales van después de --preset para que el
+        // preset no los sobrescriba. El deblock se deriva del manifiesto.
         let mut a: Vec<String> = vec![
             "--demuxer".into(), "raw".into(),
             "--input-csp".into(), "i420".into(),
@@ -81,13 +102,13 @@ impl X264EncodeConfig {
         } else {
             a.extend(["--deblock".into(), "0:0".into()]);
         }
+        if self.strict_vertical_bounds {
+            a.push("--strict-vertical-bounds".into());
+        }
         if let Some(kbps) = self.bitrate_kbps {
             a.extend(["--bitrate".into(), kbps.to_string()]);
         } else {
             a.extend(["--crf".into(), format!("{}", self.crf.unwrap_or(18.0))]);
-        }
-        if self.strict_vertical_bounds {
-            a.push("--strict-vertical-bounds".into());
         }
         a.extend(["-o".into(), out.to_string_lossy().to_string(), "-".into()]);
         a
@@ -345,5 +366,67 @@ mod tests {
         let mut off = cfg.clone();
         off.deblock_idc = 1;
         assert!(off.args(Path::new("/tmp/o")).iter().any(|a| a == "--no-deblock"));
+    }
+
+    #[test]
+    fn mid_preset_and_lookahead_parsing() {
+        for p in MID_PRESETS {
+            assert_eq!(parse_mid_preset(p).unwrap(), p.to_string());
+        }
+        assert!(parse_mid_preset("slow").is_err());
+        assert!(parse_mid_preset("").is_err());
+        assert_eq!(parse_mid_rc_lookahead("0").unwrap(), 0);
+        assert_eq!(parse_mid_rc_lookahead("5").unwrap(), 5);
+        assert_eq!(parse_mid_rc_lookahead("40").unwrap(), 40);
+        assert!(parse_mid_rc_lookahead("-1").is_err());
+        assert!(parse_mid_rc_lookahead("abc").is_err());
+    }
+
+    #[test]
+    fn x264_args_structural_order_after_preset() {
+        for preset in MID_PRESETS {
+            let cfg = X264EncodeConfig {
+                width: 1280, height: 64, fps: 24, gop: 48, level: "3.2".into(),
+                preset: preset.into(), crf: Some(18.0), bitrate_kbps: None,
+                deblock_idc: 2, strict_vertical_bounds: true, rc_lookahead: 0,
+            };
+            let args = cfg.args(Path::new("/tmp/mid.h264"));
+            let pos = |needle: &str| args.iter().position(|a| a == needle)
+                .unwrap_or_else(|| panic!("falta {needle}: {args:?}"));
+            let i_preset = pos("--preset");
+            assert_eq!(args[i_preset + 1], preset.to_string());
+            let order = [
+                "--profile", "--level", "--bframes", "--ref", "--no-weightb",
+                "--weightp", "--no-mbtree", "--scenecut", "--keyint", "--min-keyint",
+                "--no-open-gop", "--slices", "--chroma-qp-offset", "--8x8dct",
+                "--cabac", "--rc-lookahead", "--deblock", "--strict-vertical-bounds",
+            ];
+            let mut last = i_preset;
+            for flag in order {
+                let p = pos(flag);
+                assert!(p > last, "orden incorrecto para {flag}: {args:?}");
+                last = p;
+            }
+            assert!(pos("--crf") > pos("--strict-vertical-bounds"));
+            assert!(args.windows(2).any(|w| w == ["--rc-lookahead", "0"]));
+            assert!(args.windows(2).any(|w| w == ["--preset", preset]));
+        }
+    }
+
+    #[test]
+    fn x264_args_preserve_manifest_deblock() {
+        let base = X264EncodeConfig {
+            width: 1280, height: 64, fps: 24, gop: 48, level: "3.2".into(),
+            preset: "veryfast".into(), crf: Some(18.0), bitrate_kbps: None,
+            deblock_idc: 2, strict_vertical_bounds: true, rc_lookahead: 10,
+        };
+        let a2 = base.args(Path::new("/tmp/mid.h264"));
+        assert!(a2.windows(2).any(|w| w == ["--deblock", "0:0"]));
+        assert!(!a2.iter().any(|a| a == "--no-deblock"));
+        let mut c1 = base.clone();
+        c1.deblock_idc = 1;
+        let a1 = c1.args(Path::new("/tmp/mid.h264"));
+        assert!(a1.iter().any(|a| a == "--no-deblock"));
+        assert!(!a1.iter().any(|a| a == "--deblock"));
     }
 }
