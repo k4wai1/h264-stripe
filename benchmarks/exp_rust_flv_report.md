@@ -149,17 +149,21 @@ Worktree: `/home/luis/mis-repos/h264-stripe-exp/rust-flv-muxer`
   `--telemetry`, edición `mid` y chunking. El default `--mux-engine ffmpeg` y la
   salida FLV local/Annex B no cambian.
 - `scripts/rtmp_loopback_test.sh` (versionable, no ejecutado por el subagente):
-  arranca `ffmpeg -listen 1 -i rtmp://127.0.0.1:1935/live/test -c copy -f flv ...`,
-  ejecuta el cliente Rust contra ese loopback y valida el FLV recibido con
-  `scripts/validate_rust_flv.py` y decode `ffmpeg -f null`. Rechaza cualquier
-  `RTMP_URL` cuyo host no sea loopback (`127.0.0.1`, `localhost` o `::1`), usa
-  plantilla de texto en dos pasos para no cortar `#{chunk}`/`{time}`, acepta
-  `X264_BIN` y pasa `--encoder x264-patched --x264-bin <bin> --deblock-idc2`,
+  arranca `ffmpeg -listen 1 -i rtmp://127.0.0.1:1935/live/test -c copy -f flv ...`
+  o el probe RTMP loopback según `SERVER_KIND=auto|probe|ffmpeg` (default `auto`:
+  preflight `ffmpeg -hide_banner -h protocol=rtmp 2>&1 | grep -E -- '^[[:space:]]*-?listen([[:space:]]|$)'`;
+  si el FFmpeg local no ofrece `-listen`, p. ej. build con `--enable-librtmp`, usa
+  `probe` automáticamente y avisa; `SERVER_KIND=ffmpeg` falla con error claro si
+  no hay soporte `-listen`), ejecuta el cliente Rust contra ese loopback y valida
+  el FLV recibido con `scripts/validate_rust_flv.py` y decode `ffmpeg -f null`.
+  Rechaza cualquier `RTMP_URL` cuyo host no sea loopback (`127.0.0.1`, `localhost`
+  o `::1`), usa plantilla de texto en dos pasos para no cortar `#{chunk}`/`{time}`,
+  acepta `X264_BIN` y pasa `--encoder x264-patched --x264-bin <bin> --deblock-idc2`,
   envuelve el cliente con timeout y cierra/espera al listener de forma acotada.
-  Con `PING_DURING_MEDIA=1` usa `scripts/rtmp_ping_probe.py` (servidor RTMP
-  loopback mínimo) para inyectar Ping Request durante media y exigir Ping Response
-  antes de validar el FLV; `scripts/test_rtmp_loopback_static.sh` prueba la
-  plantilla y el rechazo de hosts externos sin red.
+  Con `PING_DURING_MEDIA=1` fuerza `probe` y usa `scripts/rtmp_ping_probe.py`
+  (servidor RTMP loopback mínimo) para inyectar Ping Request durante media y exigir
+  Ping Response antes de validar el FLV; `scripts/test_rtmp_loopback_static.sh`
+  prueba la plantilla y el rechazo de hosts externos sin red.
 - Limitaciones documentadas 1B:
   - Sin TLS: `rtmps://` no se soporta.
   - Sin reconexión automática: si la conexión/publish falla o hay EOF, se devuelve
@@ -292,49 +296,86 @@ Resultados reales registrados por el orquestador:
 - Logs en `benchmarks/work/exp_flv/local-1a-10s` y
   `benchmarks/work/exp_flv/local-1a-120s` (ignorados por git).
 
-## Validación loopback local serializada: PENDIENTE
+## Validación loopback local serializada
 
-Pendiente de ejecución por el orquestador (el subagente no ejecutó loopback local,
-compilación, tests, FFmpeg, benchmarks ni emisiones locales en 1B).
+### Probe loopback 10 s + ping durante media: COMPLETADO
 
-Comandos exactos previstos para el loopback (sin YouTube ni `YT_KEY`):
+Resultados reales obtenidos por el orquestador con el artifact
+`e2fbebfe007ede252f3bfb9128c8e56b4dff1ae7478caead8ae3071dc5555b0e`:
 
+- `scripts/test_rtmp_loopback_static.sh`: OK; `--print-config` con `TEXT` correcto
+  `EN VIVO · #{chunk} · {time}`.
+- `PING_DURING_MEDIA=1 LOOPS=1 MODE=text`: OK.
+  - Probe log: `PING_RESPONSE_OK timestamp=0x12345678`, `media=673`,
+    `ping_sent/ping_ok` true.
+  - Telemetría final: `control_msgs=1`, `ping_responses=1`, `acks=0`; pacing final
+    `target10000`, `slept1983`, `lag0`.
+  - FLV validator: 240 frames / 431 AAC / DTS exactos / decode limpio.
+  - FLV SHA256: `ef4260e66ebe00140e3a09ae4677dc73cc231c40ab21fd619e1e68d2d9c4661e`,
+    IDÉNTICO byte a byte al FLV local 1A de 10 s.
+  - Logs en `benchmarks/work/exp_flv/loopback-ping-10s` (ignorados por git).
+
+### Prueba larga 120 s con probe: PENDIENTE
+
+Pendiente de ejecución por el orquestador. Comando previsto:
+
+```bash
+SERVER_KIND=probe PING_DURING_MEDIA=1 PING_AFTER_MEDIA=10 \
+  H264_STRIPE_BIN=<bin> X264_BIN=<X264_BIN> ASSET_DIR=<ASSET> AUDIO_AAC=<AUDIO_120S> \
+  LOOPS=12 MODE=text scripts/rtmp_loopback_test.sh
 ```
+
+Resultados 120 s: PENDIENTE
+
+### Modo listener FFmpeg: PENDIENTE / NO DISPONIBLE EN ESTE HOST
+
+Evidencia real:
+
+- El intento con listener FFmpeg falló ANTES de conectar con
+  `RTMP_Connect0, failed to connect socket. 111 (Connection refused)`.
+- Investigación: FFmpeg n6.1.6 local está configurado `--enable-librtmp`;
+  `ffmpeg -h protocol=rtmp` lista librtmp AVOptions y NO ofrece `-listen`.
+- Por tanto este host no puede usar el listener RTMP FFmpeg sugerido; no es fallo
+  del cliente RTMP. No se declara ese modo validado.
+- Detección reproducible:
+  ```bash
+  ffmpeg -hide_banner -h protocol=rtmp 2>&1 | grep -E -- '^[[:space:]]*-?listen([[:space:]]|$)'
+  ```
+- El script hace preflight con esa detección: con `SERVER_KIND=auto` (default) usa
+  `probe` automáticamente si no aparece `-listen`; con `SERVER_KIND=ffmpeg` emite
+  error claro y no intenta el listener; en hosts con `-listen` conserva el modo
+  FFmpeg.
+
+### Comandos de validación loopback (sin YouTube ni `YT_KEY`)
+
+```bash
 # 0) Test estático (sin red): plantilla literal y rechazo de hosts no loopback.
 scripts/test_rtmp_loopback_static.sh
 
-# 1) Loopback FFmpeg listener + cliente Rust (o usar scripts/rtmp_loopback_test.sh):
-ffmpeg -hide_banner -v error -y -listen 1 \
+# 1) Probe loopback + ping durante media (modo recomendado en este host):
+PING_DURING_MEDIA=1 PING_AFTER_MEDIA=10 \
+  H264_STRIPE_BIN=<bin> X264_BIN=<X264_BIN> ASSET_DIR=<ASSET> AUDIO_AAC=<AUDIO_AAC> \
+  LOOPS=<N> MODE=text scripts/rtmp_loopback_test.sh
+
+# 2) Probe loopback sin ping (o SERVER_KIND=auto en host sin -listen):
+SERVER_KIND=probe H264_STRIPE_BIN=<bin> X264_BIN=<X264_BIN> ASSET_DIR=<ASSET> \
+  AUDIO_AAC=<AUDIO_AAC> LOOPS=<N> MODE=text scripts/rtmp_loopback_test.sh
+
+# 3) Listener FFmpeg (solo hosts con soporte -listen):
+SERVER_KIND=ffmpeg ffmpeg -hide_banner -v error -y -listen 1 \
   -i rtmp://127.0.0.1:1935/live/test \
   -c copy -f flv benchmarks/work/exp_flv/loopback.flv
 
 target/release/h264-stripe splice \
-  --asset-dir <ASSET> \
-  --out rtmp://127.0.0.1:1935/live/test \
-  --mux-engine rust \
-  --audio <AUDIO_AAC> \
+  --asset-dir <ASSET> --out rtmp://127.0.0.1:1935/live/test \
+  --mux-engine rust --audio <AUDIO_AAC> \
   --mode text --region 0,16,480,32 \
   --text 'EN VIVO · #{chunk} · {time}' \
   --text-bg transparent --dynamic-text \
   --loop <N> --telemetry \
   --encoder x264-patched --x264-bin <X264_BIN> --deblock-idc2
 
-# 2) Script automatizado (host RTMP_URL debe ser 127.0.0.1/localhost/::1):
-H264_STRIPE_BIN=<bin> X264_BIN=<X264_BIN> ASSET_DIR=<ASSET> AUDIO_AAC=<AUDIO_AAC> \
-  LOOPS=<N> MODE=text scripts/rtmp_loopback_test.sh
-
-# 3) Ping durante media (opcional; el probe exige Ping Response evento 7):
-PING_DURING_MEDIA=1 PING_AFTER_MEDIA=10 \
-  H264_STRIPE_BIN=<bin> X264_BIN=<X264_BIN> ASSET_DIR=<ASSET> AUDIO_AAC=<AUDIO_AAC> \
-  LOOPS=<N> MODE=text scripts/rtmp_loopback_test.sh
-#    (logs: benchmarks/work/exp_rtmp_loopback/ping_probe.log; debe contener PING_RESPONSE_OK)
-
-# 4) Pacing: por defecto activo en RTMP (chunks 2 s, deadlines 0/2000/4000... ms);
-#    para medir sin pacing añadir NO_PACING=1 (o --no-pacing) y comparar wall/telemetría.
-
-# 5) Validación offline del FLV recibido:
+# 4) Validación offline del FLV recibido:
 python3 scripts/validate_rust_flv.py benchmarks/work/exp_flv/loopback.flv --fps 24
 ffmpeg -v error -i benchmarks/work/exp_flv/loopback.flv -f null -
 ```
-
-Resultados loopback: PENDIENTE

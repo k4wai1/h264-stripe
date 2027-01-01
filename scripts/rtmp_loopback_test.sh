@@ -21,6 +21,7 @@ fi
 NO_PACING="${NO_PACING:-0}"
 PING_DURING_MEDIA="${PING_DURING_MEDIA:-0}"
 PING_AFTER_MEDIA="${PING_AFTER_MEDIA:-10}"
+SERVER_KIND="${SERVER_KIND:-auto}"
 CLIENT_TIMEOUT="${CLIENT_TIMEOUT:-300}"
 LISTENER_WAIT_TIMEOUT="${LISTENER_WAIT_TIMEOUT:-15}"
 FF_LOG="${FFMPEG_LOG:-$WORK/ffmpeg_listen.log}"
@@ -54,12 +55,19 @@ Variables:
   LIVE_REGION         región para text/blink (defecto 0,16,480,32)
   LIVE_TEXT           plantilla para --dynamic-text (defecto 'EN VIVO · #{chunk} · {time}')
   NO_PACING=1         añade --no-pacing al cliente
+  SERVER_KIND         auto|probe|ffmpeg (defecto auto: usa ffmpeg si soporta -listen;
+                      si el FFmpeg local es librtmp sin -listen usa probe automáticamente)
   PING_DURING_MEDIA=1 activa el probe RTMP que envía Ping Request durante media y
                       exige recibir Ping Response (evento 7); el FLV se valida igual
+                      (fuerza SERVER_KIND=probe; incompatible con SERVER_KIND=ffmpeg)
   PING_AFTER_MEDIA    mensajes de media recibidos antes de enviar el ping (defecto 10)
   CLIENT_TIMEOUT      timeout (s) del cliente (defecto 300; usar timeout externo también)
   LISTENER_WAIT_TIMEOUT timeout (s) de espera del listener/probe al cerrar (defecto 15)
   --print-config      imprime configuración/plantilla sin tocar red ni binarios
+
+Detección de soporte -listen del protocolo RTMP de FFmpeg:
+  ffmpeg -hide_banner -h protocol=rtmp 2>&1 | grep -E -- '^[[:space:]]*-?listen([[:space:]]|$)'
+  Si no aparece -listen (p. ej. FFmpeg n6.1.6 con --enable-librtmp), use probe.
 EOF
 }
 
@@ -107,6 +115,39 @@ case "$PING_DURING_MEDIA" in
     0|1) ;;
     *) die "PING_DURING_MEDIA debe ser 0 o 1" ;;
 esac
+case "$SERVER_KIND" in
+    auto|probe|ffmpeg) ;;
+    *) die "SERVER_KIND inválido '$SERVER_KIND' (auto|probe|ffmpeg)" ;;
+esac
+
+ffmpeg_supports_listen() {
+    command -v ffmpeg >/dev/null 2>&1 || return 1
+    local help
+    help="$(ffmpeg -hide_banner -h protocol=rtmp 2>&1 || true)"
+    printf '%s\n' "$help" \
+        | grep -Eq -- '^[[:space:]]*-?listen([[:space:]]|$)'
+}
+
+if [ "$PING_DURING_MEDIA" = "1" ]; then
+    if [ "$SERVER_KIND" = "ffmpeg" ]; then
+        die "PING_DURING_MEDIA=1 requiere SERVER_KIND=probe (FFmpeg listener no inyecta Ping Request)"
+    fi
+    RESOLVED_SERVER=probe
+elif [ "$SERVER_KIND" = "probe" ]; then
+    RESOLVED_SERVER=probe
+elif [ "$SERVER_KIND" = "ffmpeg" ]; then
+    if ! ffmpeg_supports_listen; then
+        die "FFmpeg local no soporta -listen en protocolo rtmp (posible build con librtmp); use SERVER_KIND=probe"
+    fi
+    RESOLVED_SERVER=ffmpeg
+else
+    if ffmpeg_supports_listen; then
+        RESOLVED_SERVER=ffmpeg
+    else
+        RESOLVED_SERVER=probe
+        echo "aviso: FFmpeg local sin -listen (librtmp u otro); usando SERVER_KIND=probe" >&2
+    fi
+fi
 
 mkdir -p "$WORK" "$(dirname "$OUT")"
 rm -f "$OUT" "$FF_LOG" "$TELEM_LOG" "$CLIENT_LOG" "$PROBE_LOG" "$DECODE_LOG"
@@ -152,11 +193,15 @@ wait_server() {
     return "$rc"
 }
 
-if [ "$PING_DURING_MEDIA" = "1" ]; then
+if [ "$RESOLVED_SERVER" = "probe" ]; then
     AUTHORITY="${URL#rtmp://}"
     AUTHORITY="${AUTHORITY%%/*}"
+    PROBE_PING_AFTER="$PING_AFTER_MEDIA"
+    if [ "$PING_DURING_MEDIA" != "1" ]; then
+        PROBE_PING_AFTER=0
+    fi
     python3 "$ROOT/scripts/rtmp_ping_probe.py" \
-        --listen "$AUTHORITY" --out "$OUT" --ping-after-media "$PING_AFTER_MEDIA" \
+        --listen "$AUTHORITY" --out "$OUT" --ping-after-media "$PROBE_PING_AFTER" \
         >"$PROBE_LOG" 2>&1 &
     SERVER_PID=$!
 else
@@ -168,7 +213,7 @@ fi
 sleep 0.5
 if ! kill -0 "$SERVER_PID" 2>/dev/null; then
     echo "error: el servidor loopback terminó antes de conectar:" >&2
-    if [ "$PING_DURING_MEDIA" = "1" ]; then
+    if [ "$RESOLVED_SERVER" = "probe" ]; then
         cat "$PROBE_LOG" >&2 || true
     else
         cat "$FF_LOG" >&2 || true
@@ -216,7 +261,7 @@ SERVER_PID=""
 
 if [ "$SERVER_RC" -ne 0 ]; then
     echo "error: servidor loopback falló (rc=$SERVER_RC)" >&2
-    if [ "$PING_DURING_MEDIA" = "1" ]; then
+    if [ "$RESOLVED_SERVER" = "probe" ]; then
         cat "$PROBE_LOG" >&2 || true
     else
         cat "$FF_LOG" >&2 || true
@@ -224,8 +269,8 @@ if [ "$SERVER_RC" -ne 0 ]; then
     exit "$SERVER_RC"
 fi
 
-if [ "$PING_DURING_MEDIA" = "1" ]; then
-    if ! grep -q 'PING_RESPONSE_OK' "$PROBE_LOG"; then
+if [ "$RESOLVED_SERVER" = "probe" ]; then
+    if [ "$PING_DURING_MEDIA" = "1" ] && ! grep -q 'PING_RESPONSE_OK' "$PROBE_LOG"; then
         echo "error: el probe no registró Ping Response durante media" >&2
         cat "$PROBE_LOG" >&2 || true
         exit 1

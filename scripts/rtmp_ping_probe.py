@@ -408,7 +408,7 @@ def main():
             else:
                 print(f"probe ignoring command {name}", flush=True)
 
-        ping_after = max(1, args.ping_after_media)
+        ping_after = args.ping_after_media
         ping_sent = False
         ping_ok = False
         ping_ts = b"\x12\x34\x56\x78"
@@ -454,7 +454,7 @@ def main():
                         audio_count += 1
                     else:
                         video_count += 1
-                    if (not ping_sent) and media_count >= ping_after:
+                    if ping_after > 0 and (not ping_sent) and media_count >= max(1, ping_after):
                         ping_payload = b"\x00\x06" + ping_ts
                         conn.sendall(encode_message(2, 4, 0, 0, ping_payload, server_chunk))
                         ping_sent = True
