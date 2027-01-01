@@ -120,7 +120,13 @@ pub trait FlvTagSink {
     fn begin(&mut self, has_audio: bool, has_video: bool) -> Result<()>;
     fn write_tag(&mut self, tag_type: u8, timestamp_ms: u64, data: &[u8]) -> Result<()>;
     fn flush(&mut self) -> Result<()>;
+    fn close(&mut self) -> Result<()> {
+        self.flush()
+    }
     fn bytes_written(&self) -> u64;
+    fn control_stats(&self) -> (u64, u64, u64) {
+        (0, 0, 0)
+    }
 }
 
 impl<W: Write> FlvTagSink for FlvWriter<W> {
@@ -148,8 +154,14 @@ impl<S: FlvTagSink + ?Sized> FlvTagSink for Box<S> {
     fn flush(&mut self) -> Result<()> {
         (**self).flush()
     }
+    fn close(&mut self) -> Result<()> {
+        (**self).close()
+    }
     fn bytes_written(&self) -> u64 {
         (**self).bytes_written()
+    }
+    fn control_stats(&self) -> (u64, u64, u64) {
+        (**self).control_stats()
     }
 }
 
@@ -644,6 +656,10 @@ impl<S: FlvTagSink> FlvMuxer<S> {
         self.video_frames_written
     }
 
+    pub fn control_stats(&self) -> (u64, u64, u64) {
+        self.sink.control_stats()
+    }
+
     pub fn into_sink(self) -> S {
         self.sink
     }
@@ -712,7 +728,7 @@ impl<S: FlvTagSink> FlvMuxer<S> {
 
     pub fn finish(&mut self, total_video_duration_ms: u64) -> Result<()> {
         self.flush_audio_before(total_video_duration_ms)?;
-        self.sink.flush()
+        self.sink.close()
     }
 }
 

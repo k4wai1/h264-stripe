@@ -5,7 +5,11 @@ use crate::flv::{
 use crate::Result;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const RTMP_DEFAULT_CHUNK_SIZE: u32 = 128;
@@ -834,7 +838,48 @@ pub fn flv_tag_to_rtmp_message(
     })
 }
 
-pub struct RtmpClient<T: Read + Write> {
+pub trait RtmpTransport: Read + Write {
+    /// Devuelve una mitad lectora independiente para el hilo de control durante
+    /// la publicación (TcpStream::try_clone). Por defecto no hay lector extra.
+    fn clone_reader(&self) -> Result<Option<Box<dyn Read + Send>>> {
+        Ok(None)
+    }
+
+    /// Desbloquea el lector de control y cierra el transporte de forma limpia.
+    fn shutdown_io(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl RtmpTransport for TcpStream {
+    fn clone_reader(&self) -> Result<Option<Box<dyn Read + Send>>> {
+        let cloned = self
+            .try_clone()
+            .map_err(|e| format!("RTMP try_clone para lector de control: {e}"))?;
+        Ok(Some(Box::new(cloned)))
+    }
+
+    fn shutdown_io(&self) -> Result<()> {
+        match self.shutdown(Shutdown::Both) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            Err(e) => Err(format!("RTMP shutdown: {e}")),
+        }
+    }
+}
+
+enum ControlEvent {
+    Message(RtmpMessage, u64),
+    Error(String),
+}
+
+struct ControlReader {
+    rx: Receiver<ControlEvent>,
+    join: Option<JoinHandle<()>>,
+    stop: Arc<AtomicBool>,
+}
+
+pub struct RtmpClient<T: RtmpTransport> {
     transport: T,
     chunk_reader: RtmpChunkReader,
     chunk_size_out: u32,
@@ -844,9 +889,13 @@ pub struct RtmpClient<T: Read + Write> {
     sent_window_ack: bool,
     bytes_written: u64,
     publishing: bool,
+    control: Option<ControlReader>,
+    control_messages_processed: u64,
+    pings_answered: u64,
+    acks_sent: u64,
 }
 
-impl<T: Read + Write> RtmpClient<T> {
+impl<T: RtmpTransport> RtmpClient<T> {
     pub fn new(transport: T) -> Self {
         Self {
             transport,
@@ -858,7 +907,19 @@ impl<T: Read + Write> RtmpClient<T> {
             sent_window_ack: false,
             bytes_written: 0,
             publishing: false,
+            control: None,
+            control_messages_processed: 0,
+            pings_answered: 0,
+            acks_sent: 0,
         }
+    }
+
+    pub fn control_stats(&self) -> (u64, u64, u64) {
+        (
+            self.control_messages_processed,
+            self.pings_answered,
+            self.acks_sent,
+        )
     }
 
     pub fn stream_id(&self) -> u32 {
@@ -987,17 +1048,22 @@ impl<T: Read + Write> RtmpClient<T> {
         self.send_message(csid, 20, message_stream_id, 0, &payload)
     }
 
-    fn maybe_send_ack(&mut self) -> Result<()> {
+    fn maybe_send_ack_for(&mut self, bytes: u64) -> Result<()> {
         if self.window_ack_size > 0 {
-            let bytes = self.chunk_reader.bytes_read();
             let threshold = self.window_ack_size as u64;
             if bytes >= self.last_ack_sent.saturating_add(threshold) {
                 let seq = (bytes & 0xFFFF_FFFF) as u32;
                 self.send_message(RTMP_CSID_CONTROL, 3, 0, 0, &seq.to_be_bytes())?;
                 self.last_ack_sent = bytes;
+                self.acks_sent += 1;
             }
         }
         Ok(())
+    }
+
+    fn maybe_send_ack(&mut self) -> Result<()> {
+        let bytes = self.chunk_reader.bytes_read();
+        self.maybe_send_ack_for(bytes)
     }
 
     fn handle_control_message(&mut self, msg: &RtmpMessage) -> Result<()> {
@@ -1041,6 +1107,7 @@ impl<T: Read + Write> RtmpClient<T> {
                     resp.extend_from_slice(&7u16.to_be_bytes());
                     resp.extend_from_slice(&msg.payload[2..6]);
                     self.send_message(RTMP_CSID_CONTROL, 4, 0, 0, &resp)?;
+                    self.pings_answered += 1;
                 }
             }
             5 => {
@@ -1072,6 +1139,189 @@ impl<T: Read + Write> RtmpClient<T> {
             _ => {}
         }
         Ok(())
+    }
+
+    fn start_control_reader(&mut self) -> Result<()> {
+        if self.control.is_some() {
+            return Ok(());
+        }
+        let reader = match self.transport.clone_reader()? {
+            Some(r) => r,
+            None => return Ok(()),
+        };
+        let initial_chunk_size = self.chunk_reader.chunk_size();
+        self.control_messages_processed = 0;
+        self.pings_answered = 0;
+        self.acks_sent = 0;
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let join = thread::Builder::new()
+            .name("rtmp-control".into())
+            .spawn(move || {
+                let mut reader = reader;
+                let mut chunk_reader = RtmpChunkReader::new();
+                if let Err(e) = chunk_reader.set_chunk_size(initial_chunk_size) {
+                    let _ = tx.send(ControlEvent::Error(e));
+                    return;
+                }
+                loop {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    match chunk_reader.read_message(&mut reader) {
+                        Ok(msg) => {
+                            if msg.message_type_id == 1 && msg.payload.len() == 4 {
+                                let size = u32::from_be_bytes([
+                                    msg.payload[0],
+                                    msg.payload[1],
+                                    msg.payload[2],
+                                    msg.payload[3],
+                                ]);
+                                if let Err(e) = chunk_reader.set_chunk_size(size) {
+                                    let _ = tx.send(ControlEvent::Error(e));
+                                    break;
+                                }
+                            } else if msg.message_type_id == 2 && msg.payload.len() == 4 {
+                                let csid = u32::from_be_bytes([
+                                    msg.payload[0],
+                                    msg.payload[1],
+                                    msg.payload[2],
+                                    msg.payload[3],
+                                ]);
+                                chunk_reader.abort(csid);
+                            }
+                            let bytes = chunk_reader.bytes_read();
+                            if tx.send(ControlEvent::Message(msg, bytes)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e) => {
+                            if !stop_thread.load(Ordering::SeqCst) {
+                                let _ = tx.send(ControlEvent::Error(e));
+                            }
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("RTMP: no se pudo crear hilo lector de control: {e}"))?;
+        self.control = Some(ControlReader {
+            rx,
+            join: Some(join),
+            stop,
+        });
+        Ok(())
+    }
+
+    fn process_control_events(&mut self) -> Result<()> {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        let mut stopping = false;
+        if let Some(ctrl) = self.control.as_ref() {
+            stopping = ctrl.stop.load(Ordering::SeqCst);
+            loop {
+                match ctrl.rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in events {
+            match ev {
+                ControlEvent::Message(msg, bytes_read) => {
+                    self.handle_media_control_message(&msg, bytes_read)?;
+                }
+                ControlEvent::Error(e) => return Err(e),
+            }
+        }
+        if disconnected && !stopping {
+            return Err("RTMP: hilo lector de control terminó inesperadamente".into());
+        }
+        Ok(())
+    }
+
+    fn handle_media_control_message(
+        &mut self,
+        msg: &RtmpMessage,
+        bytes_read: u64,
+    ) -> Result<()> {
+        self.control_messages_processed += 1;
+        match msg.message_type_id {
+            1 | 2 | 3 | 6 => {
+                self.handle_control_message(msg)?;
+            }
+            5 => {
+                self.handle_control_message(msg)?;
+                self.maybe_send_ack_for(bytes_read)?;
+            }
+            4 => {
+                if msg.payload.len() < 2 {
+                    return Err("RTMP: User Control Message truncado".into());
+                }
+                let event = u16::from_be_bytes([msg.payload[0], msg.payload[1]]);
+                if event == 1 {
+                    return Err(
+                        "RTMP: servidor cerró el stream (Stream EOF) durante la publicación".into(),
+                    );
+                }
+                self.handle_control_message(msg)?;
+            }
+            17 | 20 => {
+                let cmd = decode_command(msg)?;
+                if cmd.name == "_error" {
+                    return Err(format!(
+                        "RTMP: error del servidor durante publicación: {}",
+                        describe_status(&cmd.info)
+                    ));
+                }
+                if cmd.name == "onStatus" {
+                    let code = cmd.info.object_get_str("code").unwrap_or("");
+                    let level = cmd.info.object_get_str("level").unwrap_or("");
+                    if level == "error"
+                        || code.contains("BadName")
+                        || code.contains("Denied")
+                        || code.contains("Rejected")
+                        || code.contains("Failed")
+                    {
+                        return Err(format!(
+                            "RTMP: onStatus de error durante publicación: {}",
+                            describe_status(&cmd.info)
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn close_connection(&mut self) -> Result<()> {
+        let mut result = self.process_control_events();
+        if result.is_ok() {
+            if let Err(e) = self.transport.flush() {
+                result = Err(format!("RTMP flush: {e}"));
+            }
+        }
+        if let Some(ctrl) = self.control.take() {
+            ctrl.stop.store(true, Ordering::SeqCst);
+            let shutdown_res = self.transport.shutdown_io();
+            if result.is_ok() {
+                if let Err(e) = shutdown_res {
+                    result = Err(e);
+                }
+            }
+            if let Some(handle) = ctrl.join {
+                if handle.join().is_err() && result.is_ok() {
+                    result = Err("RTMP: hilo lector de control paniqueó".into());
+                }
+            }
+        }
+        result
     }
 
     fn read_next_message(&mut self) -> Result<RtmpMessage> {
@@ -1233,6 +1483,7 @@ impl<T: Read + Write> RtmpClient<T> {
         )?;
         self.wait_publish_start()?;
         self.publishing = true;
+        self.start_control_reader()?;
         Ok(stream_id)
     }
 }
@@ -1240,8 +1491,6 @@ impl<T: Read + Write> RtmpClient<T> {
 pub fn connect_tcp(url: &RtmpUrl) -> Result<RtmpClient<TcpStream>> {
     let stream = TcpStream::connect((url.host.as_str(), url.port))
         .map_err(|e| format!("RTMP conexión a {}:{} falló: {e}", url.host, url.port))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
     let _ = stream.set_nodelay(true);
     let mut client = RtmpClient::new(stream);
     client.handshake()?;
@@ -1249,7 +1498,7 @@ pub fn connect_tcp(url: &RtmpUrl) -> Result<RtmpClient<TcpStream>> {
     Ok(client)
 }
 
-impl<T: Read + Write> FlvTagSink for RtmpClient<T> {
+impl<T: RtmpTransport> FlvTagSink for RtmpClient<T> {
     fn begin(&mut self, _has_audio: bool, _has_video: bool) -> Result<()> {
         if !self.publishing || self.stream_id == 0 {
             return Err("RTMP: publish no iniciado antes de enviar tags".into());
@@ -1261,6 +1510,7 @@ impl<T: Read + Write> FlvTagSink for RtmpClient<T> {
         if !self.publishing || self.stream_id == 0 {
             return Err("RTMP: publish no iniciado antes de enviar tags".into());
         }
+        self.process_control_events()?;
         let msg = flv_tag_to_rtmp_message(tag_type, timestamp_ms, data, self.stream_id)?;
         let csid = match msg.message_type_id {
             8 => RTMP_CSID_AUDIO,
@@ -1269,17 +1519,27 @@ impl<T: Read + Write> FlvTagSink for RtmpClient<T> {
             other => return Err(format!("RTMP: message type {other} no soportado")),
         };
         let bytes = encode_rtmp_message_chunks(csid, &msg, self.chunk_size_out)?;
-        self.write_raw(&bytes)
+        self.write_raw(&bytes)?;
+        self.process_control_events()
     }
 
     fn flush(&mut self) -> Result<()> {
+        self.process_control_events()?;
         self.transport
             .flush()
             .map_err(|e| format!("RTMP flush: {e}"))
     }
 
+    fn close(&mut self) -> Result<()> {
+        self.close_connection()
+    }
+
     fn bytes_written(&self) -> u64 {
         self.bytes_written
+    }
+
+    fn control_stats(&self) -> (u64, u64, u64) {
+        RtmpClient::control_stats(self)
     }
 }
 
@@ -1406,12 +1666,16 @@ impl Pacer {
 mod tests {
     use super::*;
     use crate::flv::{FlvTagSink, FLV_TAG_AUDIO, FLV_TAG_VIDEO};
+    use std::collections::VecDeque;
     use std::io::{self, Cursor, Read, Write};
+    use std::sync::{Arc, Condvar, Mutex};
 
     struct MockTransport {
         input: Cursor<Vec<u8>>,
         output: Vec<u8>,
     }
+
+    impl RtmpTransport for MockTransport {}
 
     impl MockTransport {
         fn new(input: Vec<u8>) -> Self {
@@ -1434,6 +1698,103 @@ mod tests {
             Ok(buf.len())
         }
         fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct SharedState {
+        data: VecDeque<u8>,
+        closed: bool,
+    }
+
+    struct SharedTransport {
+        state: Arc<(Mutex<SharedState>, Condvar)>,
+        output: Vec<u8>,
+    }
+
+    struct SharedReader {
+        state: Arc<(Mutex<SharedState>, Condvar)>,
+    }
+
+    fn shared_read(
+        state: &Arc<(Mutex<SharedState>, Condvar)>,
+        buf: &mut [u8],
+    ) -> io::Result<usize> {
+        let (lock, cv) = &**state;
+        let mut st = lock.lock().unwrap();
+        while st.data.is_empty() && !st.closed {
+            st = cv.wait(st).unwrap();
+        }
+        if st.data.is_empty() && st.closed {
+            return Ok(0);
+        }
+        let n = buf.len().min(st.data.len());
+        for b in buf.iter_mut().take(n) {
+            *b = st.data.pop_front().unwrap();
+        }
+        Ok(n)
+    }
+
+    impl Read for SharedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            shared_read(&self.state, buf)
+        }
+    }
+
+    impl Read for SharedTransport {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            shared_read(&self.state, buf)
+        }
+    }
+
+    impl Write for SharedTransport {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl SharedTransport {
+        fn new() -> (Self, Arc<(Mutex<SharedState>, Condvar)>) {
+            let state = Arc::new((
+                Mutex::new(SharedState {
+                    data: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            ));
+            (
+                Self {
+                    state: state.clone(),
+                    output: Vec::new(),
+                },
+                state,
+            )
+        }
+
+        fn push(&self, bytes: &[u8]) {
+            let (lock, cv) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            st.data.extend(bytes.iter().copied());
+            cv.notify_all();
+        }
+    }
+
+    impl RtmpTransport for SharedTransport {
+        fn clone_reader(&self) -> Result<Option<Box<dyn Read + Send>>> {
+            Ok(Some(Box::new(SharedReader {
+                state: self.state.clone(),
+            })))
+        }
+
+        fn shutdown_io(&self) -> Result<()> {
+            let (lock, cv) = &*self.state;
+            let mut st = lock.lock().unwrap();
+            st.closed = true;
+            cv.notify_all();
             Ok(())
         }
     }
@@ -2051,5 +2412,153 @@ mod tests {
         assert_eq!(flv_tag_to_rtmp_message(FLV_TAG_VIDEO, 0, &[], 1).unwrap().timestamp, 0);
         assert_eq!(flv_tag_to_rtmp_message(FLV_TAG_VIDEO, 0x1_0000_0005, &[], 1).unwrap().timestamp, 5);
         assert!(plan.chunk_deadline_ms(0).unwrap() == 0);
+    }
+
+    fn preload_publish_responses(state: &Arc<(Mutex<SharedState>, Condvar)>) {
+        let mut server = Vec::new();
+        server.extend_from_slice(&server_message(
+            3,
+            20,
+            0,
+            0,
+            cmd_payload(
+                "_result",
+                1.0,
+                Amf0Value::Null,
+                &[status_obj("NetConnection.Connect.Success", "status")],
+            ),
+            128,
+        ));
+        server.extend_from_slice(&server_message(
+            3,
+            20,
+            0,
+            0,
+            cmd_payload("_result", 2.0, Amf0Value::Null, &[Amf0Value::Undefined]),
+            128,
+        ));
+        server.extend_from_slice(&server_message(
+            3,
+            20,
+            0,
+            0,
+            cmd_payload("_result", 3.0, Amf0Value::Null, &[Amf0Value::Undefined]),
+            128,
+        ));
+        server.extend_from_slice(&server_message(
+            3,
+            20,
+            0,
+            0,
+            cmd_payload("_result", 4.0, Amf0Value::Null, &[Amf0Value::Number(1.0)]),
+            128,
+        ));
+        server.extend_from_slice(&server_message(
+            5,
+            20,
+            1,
+            0,
+            cmd_payload(
+                "onStatus",
+                0.0,
+                Amf0Value::Null,
+                &[status_obj("NetStream.Publish.Start", "status")],
+            ),
+            128,
+        ));
+        let (lock, cv) = &**state;
+        let mut st = lock.lock().unwrap();
+        st.data.extend(server);
+        cv.notify_all();
+    }
+
+    #[test]
+    fn control_reader_during_media_answers_ping_ack_and_closes() {
+        let url = parse_rtmp_url("rtmp://127.0.0.1:1935/live/test").unwrap();
+        let (transport, state) = SharedTransport::new();
+        let mut client = RtmpClient::new(transport);
+        preload_publish_responses(&state);
+        let sid = client.connect_and_publish(&url).unwrap();
+        assert_eq!(sid, 1);
+
+        // Mensajes de control que llegan DURANTE la publicación.
+        let mut media_ctrl = Vec::new();
+        media_ctrl.extend_from_slice(&server_message(
+            2,
+            5,
+            0,
+            0,
+            16u32.to_be_bytes().to_vec(),
+            128,
+        ));
+        media_ctrl.extend_from_slice(&server_message(
+            2,
+            4,
+            0,
+            0,
+            vec![0, 6, 0x12, 0x34, 0x56, 0x78],
+            128,
+        ));
+        {
+            let (lock, cv) = &*state;
+            let mut st = lock.lock().unwrap();
+            st.data.extend(media_ctrl);
+            cv.notify_all();
+        }
+        let mut saw = false;
+        for _ in 0..400 {
+            client.process_control_events().unwrap();
+            let (_, pings, acks) = client.control_stats();
+            if pings >= 1 && acks >= 1 {
+                saw = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(saw, "stats={:?}", client.control_stats());
+        let (msgs, pings, acks) = client.control_stats();
+        assert_eq!(msgs, 2);
+        assert_eq!(pings, 1);
+        assert!(acks >= 1);
+
+        client
+            .write_tag(FLV_TAG_VIDEO, 0, &[0x17, 0x00, 0x00, 0x00, 0x00])
+            .unwrap();
+        client.close().unwrap();
+        let transport = client.into_transport();
+        let out_msgs = decode_output_messages(transport.output);
+        assert!(out_msgs.iter().any(|m| {
+            m.message_type_id == 4 && m.payload == vec![0, 7, 0x12, 0x34, 0x56, 0x78]
+        }));
+        assert!(out_msgs.iter().any(|m| m.message_type_id == 3));
+        assert!(out_msgs.iter().any(|m| m.message_type_id == 9));
+    }
+
+    #[test]
+    fn control_reader_propagates_eof_during_media_and_joins_cleanly() {
+        let url = parse_rtmp_url("rtmp://127.0.0.1:1935/live/test").unwrap();
+        let (transport, state) = SharedTransport::new();
+        let mut client = RtmpClient::new(transport);
+        preload_publish_responses(&state);
+        client.connect_and_publish(&url).unwrap();
+        {
+            let (lock, cv) = &*state;
+            let mut st = lock.lock().unwrap();
+            st.closed = true;
+            cv.notify_all();
+        }
+        let mut err = None;
+        for _ in 0..400 {
+            match client.process_control_events() {
+                Ok(()) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        let e = err.expect("debe propagar EOF del lector de control");
+        assert!(e.contains("EOF") || e.contains("cerró"), "{e}");
+        assert!(client.close().is_err());
     }
 }

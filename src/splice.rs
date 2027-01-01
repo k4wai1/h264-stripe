@@ -783,11 +783,13 @@ fn streaming_splice(
                     let tree_kb = rss_rust_kb.saturating_add(x264_rss_kb).saturating_add(dec_rss_kb);
                     let output_kind = if rust_rtmp { "rtmp" } else { "flv" };
                     let pacing_on = if rust_rtmp && opts.pacing { "on" } else { "off" };
+                    let (control_msgs, ping_responses, acks_sent) = muxer.control_stats();
                     eprintln!(
-                        "[telemetry-mux] chunk={} engine=rust output={} mux_mem=in_process rss_self_mb={:.1} pss_self_mb={} rss_tree_sum_mb={:.1} flv_bytes={} flv_total_bytes={} pacing={} pace_deadline_ms={} pace_slept_ms={} pace_lag_ms={}",
+                        "[telemetry-mux] chunk={} engine=rust output={} mux_mem=in_process rss_self_mb={:.1} pss_self_mb={} rss_tree_sum_mb={:.1} flv_bytes={} flv_total_bytes={} pacing={} pace_deadline_ms={} pace_slept_ms={} pace_lag_ms={} control_msgs={} ping_responses={} acks_sent={}",
                         global_chunk_index + 1, output_kind, rss_rust_mb, pss_str, tree_kb as f64 / 1024.0,
                         flv_chunk_bytes, muxer.bytes_written(), pacing_on,
-                        pacing_report.deadline_ms, pacing_report.slept_ms, pacing_report.lag_ms
+                        pacing_report.deadline_ms, pacing_report.slept_ms, pacing_report.lag_ms,
+                        control_msgs, ping_responses, acks_sent
                     );
                 }
             }
@@ -830,6 +832,13 @@ fn streaming_splice(
             }
         }
         muxer.finish(total_duration_ms)?;
+        if opts.telemetry && rust_rtmp {
+            let (control_msgs, ping_responses, acks_sent) = muxer.control_stats();
+            eprintln!(
+                "[telemetry-control] final control_msgs={} ping_responses={} acks_sent={} bytes_written={}",
+                control_msgs, ping_responses, acks_sent, muxer.bytes_written()
+            );
+        }
     }
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
