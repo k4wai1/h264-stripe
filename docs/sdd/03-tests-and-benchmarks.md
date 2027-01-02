@@ -213,7 +213,15 @@ Reporte completo: [`benchmarks/exp_n_stripes_report.md`](../../benchmarks/exp_n_
 
 ### 3.7 Smoke local con subset CJK (evidencia ignorada)
 
-Prueba local con un subconjunto real de fuente externa de 674 codepoints / 216 KiB (generado fuera de Git) y texto con >512 kanji repartido en 4 slots. Antes de `b73c40d`, los chunks 5 y 6 tardaban 2388.3 y 2301.8 ms. Con `b73c40d` (build musl): mediana/p95/máx 1064.9/1118.9/1138.4 ms, ningún chunk ≥ 2000 ms, RSS del proceso Rust 11.3–11.9 MB y wall 18.7537 s frente a 28.3793 s del caso anterior. El FLV resultante tiene el mismo SHA-256 antes y después (`71df7bf8f0016f7f8e086c4b1002cff36e2aff7d8b45df305aecb9079a5aca4b`) y la decodificación de 10 s con `ffmpeg` da `stderr` vacío. `cargo test`: 107 tests de librería + 2 de pipeline; el test CJK unitario se omite si no hay fuente CJK en rutas estándar y este smoke real usó una fuente externa. No sustituye la prueba larga en VPS.
+Prueba local con un subconjunto real de fuente externa de 674 codepoints / 216 KiB (generado fuera de Git) y texto con >512 kanji repartido en 4 slots. Antes de `b73c40d`, los chunks 5 y 6 tardaban 2388.3 y 2301.8 ms. Con `b73c40d` (build musl): mediana/p95/máx 1064.9/1118.9/1138.4 ms, ningún chunk ≥ 2000 ms, RSS del proceso Rust 11.3–11.9 MB y wall 18.7537 s frente a 28.3793 s del caso anterior. El FLV resultante tiene el mismo SHA-256 antes y después (`71df7bf8f0016f7f8e086c4b1002cff36e2aff7d8b45df305aecb9079a5aca4b`) y la decodificación de 10 s con `ffmpeg` da `stderr` vacío. `cargo test`: 107 tests de librería + 2 de pipeline; el test CJK unitario se omite si no hay fuente CJK en rutas estándar y este smoke real usó una fuente externa. La prueba larga en VPS se documenta en §3.8 y en [`benchmarks/exp_cjk_vps_report.md`](../../benchmarks/exp_cjk_vps_report.md).
+
+### 3.8 Prueba larga en VPS efímero (Chisa, 4 slots)
+
+Reporte completo: [`benchmarks/exp_cjk_vps_report.md`](../../benchmarks/exp_cjk_vps_report.md).
+
+- VPS efímero Alpine de 1 CPU / 93 MiB / zram 128 MiB, `taskset -c 0`, binario musl `b73c40d`, 4 slots con marquee y subset CJK, salida FLV local sin RTMP.
+- Pasada final válida: rc 0, wall 136 s, 104 chunks; `encode_ms` mediana/p95/máx 545.95/603.0/655.7 ms (ninguno ≥ 2000 ms); RSS Rust 13.9–16.2 MB; decoder máx 11 MB; mínimo `available` 26 MiB; FLV de 49,675,313 B, 6221 frames de vídeo, 8931 frames AAC, decodificación `ffmpeg` con `stderr` vacío y SHA-256 idéntico a la primera pasada válida (`2ddd8e4d90752c99f6134d1cc9872db0d3ca1c604af90388735bf5fc59f35c23`).
+- Memoria: sin evidencia de fuga de RSS ni de nueva escritura a swap/zram; la disponible se recupera (~50 MiB al final y 57 MiB después). **Reserva:** no se puede afirmar I/O de paginación estrictamente cero: hubo 32 KiB de swap-in (`pswpin +8` páginas de 4096 B, una vez ~35 s tras el inicio), 0 swap-out y sin crecimiento de zram.
 
 ## 4. Criterio de decisión Ruta 1 vs Ruta 2
 
